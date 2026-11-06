@@ -133,3 +133,6 @@ dmypy.json
 
 # Code
 src/scratch.py
+
+# Scraped ETF resource pages (local only)
+resources/

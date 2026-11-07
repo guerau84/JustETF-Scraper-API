@@ -10,10 +10,10 @@ objects instead of formatted strings, and (2) persist scraped data into an exter
 
 | # | Goal | Status |
 |---|------|--------|
-| 1 | Add `getDataDict(isin, language)` returning structured data (dict / JSON-serializable) | To do |
-| 2 | Persist data to Turso DB with an upsert-based schema | To do |
-| 3 | Keep backward compatibility: `scrape()` keeps returning the formatted string | To do |
-| 4 | Clean up debug HTML artifacts in `resources/` | To do |
+| 1 | Add `getDataDict(isin, language)` returning structured data (dict / JSON-serializable) | ✅ Done |
+| 2 | Persist data to Turso DB with an upsert-based schema | ✅ Done |
+| 3 | Keep backward compatibility: `scrape()` keeps returning the formatted string | ✅ Done |
+| 4 | Clean up debug HTML artifacts in `resources/` | ✅ Done |
 
 ### Current state (as of 2026-11-07)
 
@@ -27,6 +27,23 @@ objects instead of formatted strings, and (2) persist scraped data into an exter
 - Original `src/JustETFScraper.py` remains in the repo but is broken against the
   current JustETF site; `src/modern_scraper.py` is a standalone test script used
   during development.
+
+### Implementation status (2026-11-07) — all goals complete
+
+- `src/data_models.py` — `normalise()` + helpers (`_pct_to_float`,
+  `_count_to_int`, `_snake_case`); self-test with the local fixture HTML
+  (`python src/data_models.py`, no network).
+- `src/JustETFScraper_modern.py` — added `getDataDict()`; `scrape()` output is
+  unchanged; shared `_validate_input()` helper. Bonus bugfix: the holdings
+  count parser now accepts `.` as a thousands separator (Italian pages
+  previously returned e.g. `249` instead of `1249`).
+- `src/turso_store.py` — Turso HTTP client (`init_schema`, `store_etf`,
+  `get_etf`, `history`); stdlib-only, retries once on transient errors,
+  skips gracefully without `TURSO_URL`/`TURSO_TOKEN`.
+- `src/store_example.py` — end-to-end demo (`python src/store_example.py [ISIN] [language]`).
+- `resources/` — debug `etf_<ISIN>_<lang>.html` files removed (fixtures for the
+  offline self-tests now need to be regenerated with `getFile()` when needed).
+- `README.md` — documents `getDataDict`, env vars and Turso setup.
 
 ---
 

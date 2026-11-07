@@ -11,10 +11,12 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-# Never let the test suite touch a real Turso database, even if a developer
-# has a `.env` file with credentials in the project root.
-os.environ["TURSO_URL"] = ""
-os.environ["TURSO_TOKEN"] = ""
+# Never let the test suite touch a real PostgreSQL database, even if a
+# developer has a `.env` file with credentials in the project root.
+os.environ["DATABASE_URL"] = ""
+for _pg_var in ("PGHOST", "PGPORT", "PGUSER", "PGPASSWORD", "PGDATABASE",
+                "PGSSLMODE", "PGSSLROOTCERT"):
+    os.environ[_pg_var] = ""
 os.environ.setdefault("ETF_API_RATE_LIMIT", "1000")
 
 
@@ -98,13 +100,16 @@ def sample_html():
 
 
 @pytest.fixture(autouse=True)
-def reset_state(monkeypatch):
-    """Isolate every test: empty caches, no Turso by default."""
-    import api_service
+def reset_state():
+    """Isolate every test: empty caches, no database by default.
+
+    The empty DATABASE_URL / PG* variables set at import time make
+    `db_store.is_configured()` return False, so no test can reach a real
+    database even if the developer has a `.env` file in the project root.
+    """
     import JustETFScraper_modern as scraper
 
     scraper.clear_cache()
-    monkeypatch.setattr(api_service.turso_store, "is_configured", lambda: False)
     yield
     scraper.clear_cache()
 

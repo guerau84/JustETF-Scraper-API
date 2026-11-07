@@ -98,7 +98,8 @@ def test_health(client):
     assert response.status_code == 200
     body = response.json()
     assert body["status"] == "ok"
-    assert body["turso_configured"] is False
+    assert body["database_configured"] is False
+    assert body["database"] == "postgres"
     assert body["cache_ttl"] == api_service.CACHE_TTL_SECONDS
     assert body["version"] == api_service.API_VERSION
 
@@ -130,10 +131,10 @@ def test_etf_scrape_success_headers(client, monkeypatch, sample_data):
     assert calls == {"isin": "IE00B4L5Y983", "language": "it", "max_age": 300}
 
 
-def test_fresh_turso_snapshot_returns_cache(client, monkeypatch, sample_data):
+def test_fresh_postgres_snapshot_returns_cache(client, monkeypatch, sample_data):
     snapshot = dict(sample_data, scraped_at=_iso_ago(10))
-    monkeypatch.setattr(api_service.turso_store, "is_configured", lambda: True)
-    monkeypatch.setattr(api_service.turso_store, "get_etf",
+    monkeypatch.setattr(api_service.db_store, "is_configured", lambda: True)
+    monkeypatch.setattr(api_service.db_store, "get_etf",
                         lambda isin, language: snapshot)
 
     def boom(*args, **kwargs):
@@ -149,13 +150,13 @@ def test_fresh_turso_snapshot_returns_cache(client, monkeypatch, sample_data):
     assert response.headers["cache-control"].startswith("public, max-age=")
 
 
-def test_stale_turso_snapshot_scrapes_and_stores(client, monkeypatch, sample_data):
+def test_stale_postgres_snapshot_scrapes_and_stores(client, monkeypatch, sample_data):
     stale = dict(sample_data, scraped_at="2020-01-01T00:00:00Z")
     stored = []
-    monkeypatch.setattr(api_service.turso_store, "is_configured", lambda: True)
-    monkeypatch.setattr(api_service.turso_store, "get_etf",
+    monkeypatch.setattr(api_service.db_store, "is_configured", lambda: True)
+    monkeypatch.setattr(api_service.db_store, "get_etf",
                         lambda isin, language: stale)
-    monkeypatch.setattr(api_service.turso_store, "store_etf",
+    monkeypatch.setattr(api_service.db_store, "store_etf",
                         lambda data: stored.append(data) or 0)
     _fake_scraper(monkeypatch, sample_data)
 
@@ -166,13 +167,13 @@ def test_stale_turso_snapshot_scrapes_and_stores(client, monkeypatch, sample_dat
     assert stored == [sample_data]
 
 
-def test_fresh_true_bypasses_turso_and_cache(client, monkeypatch, sample_data):
-    turso_calls = []
+def test_fresh_true_bypasses_database_and_cache(client, monkeypatch, sample_data):
+    db_calls = []
     seen = {}
-    monkeypatch.setattr(api_service.turso_store, "is_configured", lambda: True)
-    monkeypatch.setattr(api_service.turso_store, "get_etf",
-                        lambda isin, language: turso_calls.append((isin, language)))
-    monkeypatch.setattr(api_service.turso_store, "store_etf", lambda data: 0)
+    monkeypatch.setattr(api_service.db_store, "is_configured", lambda: True)
+    monkeypatch.setattr(api_service.db_store, "get_etf",
+                        lambda isin, language: db_calls.append((isin, language)))
+    monkeypatch.setattr(api_service.db_store, "store_etf", lambda data: 0)
 
     def fake(isin, language, max_age=None):
         seen["max_age"] = max_age
@@ -183,7 +184,7 @@ def test_fresh_true_bypasses_turso_and_cache(client, monkeypatch, sample_data):
     response = client.get("/etf/IE00B4L5Y983?language=en&fresh=true")
 
     assert response.status_code == 200
-    assert turso_calls == []
+    assert db_calls == []
     assert seen["max_age"] == 0
     assert response.headers["x-data-source"] == "scrape"
     assert response.headers["cache-control"] == "public, max-age=0"
@@ -238,17 +239,17 @@ def test_explicit_language_wins_over_header(client, monkeypatch, sample_data):
     assert calls["language"] == "en"
 
 
-def test_turso_not_configured_still_works(client, monkeypatch, sample_data):
+def test_database_not_configured_still_works(client, monkeypatch, sample_data):
     _fake_scraper(monkeypatch, sample_data)
     response = client.get("/etf/IE00B4L5Y983?language=en")
     assert response.status_code == 200
 
 
-def test_turso_runtime_failure_does_not_break_etf(client, monkeypatch, sample_data):
-    monkeypatch.setattr(api_service.turso_store, "is_configured", lambda: True)
-    monkeypatch.setattr(api_service.turso_store, "get_etf",
+def test_database_runtime_failure_does_not_break_etf(client, monkeypatch, sample_data):
+    monkeypatch.setattr(api_service.db_store, "is_configured", lambda: True)
+    monkeypatch.setattr(api_service.db_store, "get_etf",
                         lambda isin, language: -1)
-    monkeypatch.setattr(api_service.turso_store, "store_etf", lambda data: -1)
+    monkeypatch.setattr(api_service.db_store, "store_etf", lambda data: -1)
     _fake_scraper(monkeypatch, sample_data)
 
     response = client.get("/etf/IE00B4L5Y983?language=en")
@@ -331,8 +332,8 @@ def test_history_success(client, monkeypatch):
         "num_holdings": 1249,
         "top10_weight_pct": 27.78,
     }]
-    monkeypatch.setattr(api_service.turso_store, "is_configured", lambda: True)
-    monkeypatch.setattr(api_service.turso_store, "history",
+    monkeypatch.setattr(api_service.db_store, "is_configured", lambda: True)
+    monkeypatch.setattr(api_service.db_store, "history",
                         lambda isin, language: rows)
 
     response = client.get("/etf/IE00B4L5Y983/history?language=en")
@@ -345,8 +346,8 @@ def test_history_success(client, monkeypatch):
 
 
 def test_history_unavailable_returns_503(client, monkeypatch):
-    monkeypatch.setattr(api_service.turso_store, "is_configured", lambda: True)
-    monkeypatch.setattr(api_service.turso_store, "history",
+    monkeypatch.setattr(api_service.db_store, "is_configured", lambda: True)
+    monkeypatch.setattr(api_service.db_store, "history",
                         lambda isin, language: -1)
 
     response = client.get("/etf/IE00B4L5Y983/history?language=en")

@@ -6,10 +6,14 @@ Compatible interface with the original JustETFScraper module
 import os
 import gzip
 import re
+import socket
+import threading
+import time
+from datetime import datetime, timezone
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 from html.parser import HTMLParser
-from typing import Dict, List, Optional, Any, Union
+from typing import Dict, List, Optional, Any, Tuple, Union
 
 from data_models import normalise
 
@@ -17,6 +21,54 @@ from data_models import normalise
 # Constants
 USELESS_DATA = 184
 SUPPORTED_LANGUAGES = ["en", "it"]
+DEFAULT_CACHE_TTL_SECONDS = 300.0
+DEFAULT_UPSTREAM_TIMEOUT_SECONDS = 15.0
+MAX_CACHE_AGE_SECONDS = 86400.0
+
+
+def _env_float(name: str, default: float) -> float:
+    """Read a float from the environment, falling back to `default`."""
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+# In-memory cache TTL and upstream timeout are configurable (see .env.example).
+CACHE_TTL_SECONDS = max(0.0, _env_float("ETF_API_CACHE_TTL", DEFAULT_CACHE_TTL_SECONDS))
+UPSTREAM_TIMEOUT_SECONDS = max(1.0, _env_float(
+    "ETF_API_UPSTREAM_TIMEOUT", DEFAULT_UPSTREAM_TIMEOUT_SECONDS))
+
+
+# =============================================================================
+# Typed errors
+# =============================================================================
+# The HTTP API needs to map failures to correct status codes. The classic
+# functions (`scrape`, `getDataDict`) keep their old "-1 on any error"
+# contract by catching these exceptions internally.
+
+class ETFError(Exception):
+    """Base class for all typed scraper errors."""
+
+
+class UnsupportedLanguageError(ETFError):
+    """The requested language is not supported."""
+
+
+class InvalidISINError(ETFError):
+    """The ISIN does not have a valid format."""
+
+
+class ETFNotFoundError(ETFError):
+    """JustETF does not know the ISIN (404 or search/error page)."""
+
+
+class UpstreamTimeoutError(ETFError):
+    """The request against JustETF timed out."""
+
+
+class UpstreamError(ETFError):
+    """Any other upstream failure (HTTP 403/5xx, network error, ...)."""
 
 # Language-specific strings (kept for compatibility)
 SPLIT_HASH_MAP = {
@@ -50,8 +102,80 @@ DATA_NOT_FOUND_HASH_MAP = {
     "it": ["Dati non disponibili", "Impossibile reperire i dati riferiti alle partecipazioni dell'ETF"]
 }
 
-# Global cache for parsed data
-_parsed_cache: Dict[str, Dict] = {}
+# Global cache for parsed data: {cache_key: (epoch_timestamp, raw_data)}
+# Entries expire according to CACHE_TTL_SECONDS (or a per-call max_age).
+_parsed_cache: Dict[str, Tuple[float, Dict]] = {}
+_cache_lock = threading.Lock()
+
+
+def _cache_key(isin: str, language: str) -> str:
+    return f"{isin.upper()}_{language.lower()}"
+
+
+def _normalise_max_age(max_age: Optional[float]) -> float:
+    """Return a safe TTL in seconds (defaults to CACHE_TTL_SECONDS)."""
+    if max_age is None:
+        return CACHE_TTL_SECONDS
+    try:
+        value = float(max_age)
+    except (TypeError, ValueError):
+        return CACHE_TTL_SECONDS
+    return max(0.0, min(value, MAX_CACHE_AGE_SECONDS))
+
+
+def _cache_lookup(key: str, max_age: Optional[float] = None) -> Optional[Tuple[Dict, float]]:
+    """
+    Return (raw_data, timestamp) when the entry is still fresh, else None.
+
+    A max_age of 0 always misses, which is how `fresh=true` bypasses the
+    in-memory cache. Legacy entries stored as a plain dict are accepted.
+    """
+    ttl = _normalise_max_age(max_age)
+    now = time.time()
+    with _cache_lock:
+        entry = _parsed_cache.get(key)
+    if entry is None:
+        return None
+    if isinstance(entry, tuple) and len(entry) == 2:
+        timestamp, data = entry
+    else:  # defensive: tolerate the old {key: data} layout
+        timestamp, data = now, entry
+    if ttl <= 0 or (now - float(timestamp)) >= ttl:
+        return None
+    return data, float(timestamp)
+
+
+def _cache_store(key: str, data: Dict) -> float:
+    """Store raw parsed data and return the timestamp used for the entry."""
+    timestamp = time.time()
+    with _cache_lock:
+        _parsed_cache[key] = (timestamp, data)
+    return timestamp
+
+
+def clear_cache(isin: Optional[str] = None, language: Optional[str] = None) -> int:
+    """
+    Clear the in-memory parsed-data cache.
+
+    With no arguments the whole cache is cleared. With `isin` (and optionally
+    `language`) only the matching entries are removed. Returns 0.
+    """
+    with _cache_lock:
+        if isin is None:
+            _parsed_cache.clear()
+        elif language is not None:
+            _parsed_cache.pop(_cache_key(isin, language), None)
+        else:
+            prefix = f"{isin.upper()}_"
+            for key in [k for k in _parsed_cache if k.startswith(prefix)]:
+                _parsed_cache.pop(key, None)
+    return 0
+
+
+def _epoch_to_iso(timestamp: float) -> str:
+    """Convert a POSIX timestamp to the ISO-8601 UTC format used by data_models."""
+    return datetime.fromtimestamp(float(timestamp), timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ")
 
 
 class JustETFParser(HTMLParser):
@@ -205,7 +329,7 @@ class JustETFParser(HTMLParser):
 
 
 def _fetch_html(isin: str, language: str) -> str:
-    """Fetch ETF HTML from JustETF"""
+    """Fetch ETF HTML from JustETF, raising typed errors on failure."""
     url = f"https://www.justetf.com/{language}/etf-profile.html?isin={isin.upper()}#overview"
     
     headers = {
@@ -224,15 +348,28 @@ def _fetch_html(isin: str, language: str) -> str:
     
     req = Request(url, headers=headers)
     try:
-        with urlopen(req, timeout=30) as response:
+        with urlopen(req, timeout=UPSTREAM_TIMEOUT_SECONDS) as response:
             content = response.read()
             if content[:2] == b'\x1f\x8b':
                 content = gzip.decompress(content)
             return content.decode('utf-8')
     except HTTPError as e:
         if e.code == 404:
-            raise ValueError(f"ISIN not found: {isin}")
-        raise
+            raise ETFNotFoundError(f"ETF not found on JustETF: {isin}") from e
+        raise UpstreamError(
+            f"JustETF returned HTTP {e.code} for {isin}") from e
+    except (TimeoutError, socket.timeout) as e:
+        raise UpstreamTimeoutError(
+            f"JustETF request timed out after {UPSTREAM_TIMEOUT_SECONDS:.0f}s") from e
+    except URLError as e:
+        reason = getattr(e, 'reason', e)
+        if isinstance(reason, (TimeoutError, socket.timeout)) or \
+                'timed out' in str(reason).lower():
+            raise UpstreamTimeoutError(
+                f"JustETF request timed out after {UPSTREAM_TIMEOUT_SECONDS:.0f}s") from e
+        raise UpstreamError(f"Could not reach JustETF: {reason}") from e
+    except OSError as e:
+        raise UpstreamError(f"Could not reach JustETF: {e}") from e
 
 
 def _parse_html(html: str) -> Dict:
@@ -242,26 +379,99 @@ def _parse_html(html: str) -> Dict:
     return parser.data
 
 
-def _get_parsed_data(isin: str, language: str) -> Dict:
-    """Get parsed data, using cache if available"""
-    cache_key = f"{isin.upper()}_{language.lower()}"
-    if cache_key not in _parsed_cache:
-        html = _fetch_html(isin, language)
-        _parsed_cache[cache_key] = _parse_html(html)
-    return _parsed_cache[cache_key]
+def _validate_or_raise(isin: str, language: str) -> None:
+    """Validate language and ISIN format, raising a typed error on failure."""
+    if language not in SUPPORTED_LANGUAGES:
+        raise UnsupportedLanguageError("The selected language is not implemented yet")
+    if not ((len(isin) == 12) and (not isin[0].isnumeric()) and (not isin[1].isnumeric())):
+        raise InvalidISINError("Bad ISIN format, please check the ISIN code")
+
+
+def validate(isin: str, language: str) -> None:
+    """Public validation helper (raises ETFError subclasses)."""
+    _validate_or_raise((isin or "").upper(), (language or "").lower())
+
+
+def _ensure_valid_data(data: Dict, isin: str) -> None:
+    """Reject search/error pages that JustETF returns for unknown ISINs."""
+    name = data.get('name')
+    if not name or 'ETF Screener' in str(name):
+        raise ETFNotFoundError(f"ETF not found on JustETF: {isin}")
+
+
+def _get_raw_data_with_meta(isin: str, language: str,
+                            max_age: Optional[float] = None) -> Tuple[Dict, float, bool]:
+    """
+    Typed core: return (raw parsed data, fetch timestamp, from_cache).
+
+    Raises UnsupportedLanguageError, InvalidISINError, ETFNotFoundError,
+    UpstreamTimeoutError or UpstreamError. This is the single place where the
+    in-memory TTL cache is consulted.
+    """
+    isin = (isin or "").upper()
+    language = (language or "").lower()
+    _validate_or_raise(isin, language)
+
+    cache_key = _cache_key(isin, language)
+    cached = _cache_lookup(cache_key, max_age=max_age)
+    if cached is not None:
+        data, timestamp = cached
+        _ensure_valid_data(data, isin)
+        return data, timestamp, True
+
+    html = _fetch_html(isin, language)
+    data = _parse_html(html)
+    _ensure_valid_data(data, isin)
+    timestamp = _cache_store(cache_key, data)
+    return data, timestamp, False
+
+
+def _get_parsed_data(isin: str, language: str,
+                     max_age: Optional[float] = None) -> Dict:
+    """Backward-compatible helper: raw parsed data (raises typed errors)."""
+    data, _, _ = _get_raw_data_with_meta(isin, language, max_age=max_age)
+    return data
+
+
+def get_data_with_meta(myISIN: str, myLanguage: str,
+                       max_age: Optional[float] = None) -> Tuple[Dict, float, bool]:
+    """
+    Typed structured-data access with cache metadata.
+
+    Returns (normalised dict, fetch timestamp, from_cache). Raises the same
+    typed errors as `get_data()`. Used by the HTTP API for X-Data-Source /
+    X-Cached-At headers.
+    """
+    isin = (myISIN or "").upper()
+    language = (myLanguage or "").lower()
+    raw, timestamp, from_cache = _get_raw_data_with_meta(
+        isin, language, max_age=max_age)
+    data = normalise(raw, isin=isin, language=language,
+                     scraped_at=_epoch_to_iso(timestamp))
+    return data, timestamp, from_cache
+
+
+def get_data(myISIN: str, myLanguage: str,
+             max_age: Optional[float] = None) -> Dict:
+    """
+    Scrape an ETF and return clean, structured data (dict / JSON-serializable).
+
+    Unlike `getDataDict()`, this is the typed core: it raises
+    UnsupportedLanguageError, InvalidISINError, ETFNotFoundError,
+    UpstreamTimeoutError or UpstreamError instead of returning -1.
+    """
+    data, _, _ = get_data_with_meta(myISIN, myLanguage, max_age=max_age)
+    return data
 
 
 def _validate_input(isin: str, language: str) -> bool:
     """Validate language and ISIN format. Prints an error message on failure."""
-    language_lower = language.lower()
-    isin_upper = isin.upper()
-    if language_lower not in SUPPORTED_LANGUAGES:
-        print("\nERROR: The selected language is not implemented yet")
+    try:
+        _validate_or_raise(isin.upper(), language.lower())
+        return True
+    except ETFError as e:
+        print(f"\nERROR: {e}")
         return False
-    if not ((len(isin_upper) == 12) and (not isin_upper[0].isnumeric()) and (not isin_upper[1].isnumeric())):
-        print("\nERROR: Bad ISIN format, please check the ISIN code")
-        return False
-    return True
 
 
 def _map_general_data(general: Dict, language: str) -> List[str]:
@@ -377,10 +587,10 @@ def getFile(ISIN: str, language: str) -> List[str]:
             f.write(html)
         
         # Cache the parsed data
-        _parsed_cache[f"{isin_upper}_{language_lower}"] = _parse_html(html)
+        _cache_store(_cache_key(isin_upper, language_lower), _parse_html(html))
         
         return html.split("\n")
-    except ValueError as e:
+    except ETFError as e:
         print(f"\nERROR: {e}")
         return ["-"]
     except Exception as e:
@@ -402,10 +612,10 @@ def cleanHtml() -> int:
 
 def _ensure_cached(isin: str, language: str):
     """Ensure data is cached for the given ISIN/language"""
-    cache_key = f"{isin.upper()}_{language.lower()}"
-    if cache_key not in _parsed_cache:
+    cache_key = _cache_key(isin, language)
+    if _cache_lookup(cache_key) is None:
         html = _fetch_html(isin, language)
-        _parsed_cache[cache_key] = _parse_html(html)
+        _cache_store(cache_key, _parse_html(html))
 
 
 def getName(nameString: Union[List[str], str], singleFunctionCall: bool) -> str:
@@ -571,13 +781,15 @@ def getGeneralInformations(sInformations: Union[List[str], str], language: str, 
         return ["-"]
 
 
-def getDataDict(myISIN: str, myLanguage: str) -> Union[Dict, int]:
+def getDataDict(myISIN: str, myLanguage: str,
+                max_age: Optional[float] = None) -> Union[Dict, int]:
     """
     Scrape an ETF and return clean, structured data (dict / JSON-serializable)
     instead of the formatted string produced by scrape().
 
     Error contract matches scrape(): returns -1 for unsupported language,
-    bad ISIN format or non-existent ISIN.
+    bad ISIN format or non-existent ISIN. Internally this is a thin wrapper
+    around the typed `get_data()`, which raises ETFError subclasses.
 
     Output shape (see data_models.normalise):
     {
@@ -592,23 +804,8 @@ def getDataDict(myISIN: str, myLanguage: str) -> Union[Dict, int]:
     }
     """
     try:
-        isin = myISIN.upper()
-        language = myLanguage.lower()
-
-        if not _validate_input(isin, language):
-            return -1
-
-        # Get all data from cache/fetch
-        data = _get_parsed_data(isin, language)
-
-        # Check if we got valid ETF data (not a search/error page)
-        if not data.get('name') or 'ETF Screener' in data.get('name', ''):
-            print("\nERROR: Unexpected error occurred, please verify the ISIN and retry")
-            return -1
-
-        return normalise(data, isin=isin, language=language)
-
-    except ValueError as e:
+        return get_data(myISIN, myLanguage, max_age=max_age)
+    except ETFError as e:
         print(f"\nERROR: {e}")
         return -1
     except Exception as e:
@@ -621,6 +818,10 @@ def scrape(myISIN: str, myLanguage: str) -> Union[str, int]:
     """
     Main scrape function - returns formatted string with all data
     Compatible with original API
+
+    The formatting below intentionally works on the raw parser output (not
+    the normalised dict) so locale-specific values such as "5,79%" are
+    preserved exactly as before.
     """
     print("\n---------------------------------------------------------------------------")
     
@@ -628,18 +829,9 @@ def scrape(myISIN: str, myLanguage: str) -> Union[str, int]:
         isin = myISIN.upper()
         language = myLanguage.lower()
         
-        if not _validate_input(isin, language):
-            return -1
-        
-        # Get all data from cache/fetch
-        data = _get_parsed_data(isin, language)
-        
-        # Check if we got valid ETF data (not a search/error page)
-        if not data.get('name') or 'ETF Screener' in data.get('name', ''):
-            print(f"\nERROR: Unexpected error occurred, please verify the ISIN and retry")
-            print("---------------------------------------------------------------------------\n")
-            cleanHtml()
-            return -1
+        # Typed core: validates input, uses the TTL cache and raises ETFError
+        # subclasses on failure.
+        data, _, _ = _get_raw_data_with_meta(isin, language)
         
         name = data.get('name', '-')
         ticker = data.get('ticker', '-')
@@ -698,7 +890,7 @@ def scrape(myISIN: str, myLanguage: str) -> Union[str, int]:
         cleanHtml()
         return result
         
-    except ValueError as e:
+    except ETFError as e:
         print(f"\nERROR: {e}")
         print("---------------------------------------------------------------------------\n")
         cleanHtml()

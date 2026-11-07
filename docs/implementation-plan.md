@@ -1,0 +1,273 @@
+# Implementation Plan: Structured Data & Turso DB Persistence
+
+This document describes the plan to (1) expose ETF data as clean, structured Python
+objects instead of formatted strings, and (2) persist scraped data into an external
+**Turso DB** (libSQL / SQLite-compatible edge database).
+
+---
+
+## 1. Goals
+
+| # | Goal | Status |
+|---|------|--------|
+| 1 | Add `getDataDict(isin, language)` returning structured data (dict / JSON-serializable) | To do |
+| 2 | Persist data to Turso DB with an upsert-based schema | To do |
+| 3 | Keep backward compatibility: `scrape()` keeps returning the formatted string | To do |
+| 4 | Clean up debug HTML artifacts in `resources/` | To do |
+
+### Current state (as of 2026-11-07)
+
+- `src/JustETFScraper_modern.py` is a working rewrite of the original scraper:
+  - Uses browser-like HTTP headers + gzip decompression (the original got HTTP 403).
+  - Parses the new JustETF HTML layout via `data-testid` attributes using
+    `html.parser.HTMLParser` (no third-party dependencies).
+  - Caches parsed results in memory (`_parsed_cache`) keyed by `ISIN_language`.
+  - Detects unsupported languages, bad ISIN formats and non-existent ISINs
+    (the site returns a search page instead of a 404 for missing ISINs).
+- Original `src/JustETFScraper.py` remains in the repo but is broken against the
+  current JustETF site; `src/modern_scraper.py` is a standalone test script used
+  during development.
+
+---
+
+## 2. Structured data model
+
+`getDataDict(isin, language)` will return:
+
+```python
+{
+  "isin": "IE00B4L5Y983",
+  "language": "en",
+  "name": "iShares Core MSCI World UCITS ETF USD (Acc)",
+  "ticker": "IWDA",
+  "url": "https://www.justetf.com/en/etf-profile.html?isin=IE00B4L5Y983#overview",
+  "num_holdings": 1249,               # int
+  "top_10_weight_pct": 27.78,         # float
+  "holdings": [                        # list of dicts, max 10 items
+      {"name": "NVIDIA Corp.", "weight_pct": 5.79},
+      ...
+  ],
+  "countries": [                       # list of dicts, max 5 items
+      {"name": "United States", "weight_pct": 70.81},
+      ...
+  ],
+  "sectors": [                         # list of dicts, max 5 items
+      {"name": "Technology", "weight_pct": 37.77},
+      ...
+  ],
+  "general": {                         # dict of string keys -> values
+      "index": "MSCI World",
+      "investment_focus": "Equity, World",
+      "fund_size": "EUR 131,829 m",
+      "ter": "0.20% p.a.",
+      "replication": "Optimized sampling",
+      "legal_structure": "ETF",
+      "strategy_risk": "Long-only",
+      "sustainable": "No",
+      "fund_currency": "USD",
+      "currency_hedged": "No",
+      "volatility_1y": "10.86%",
+      "launch_date": "25 September 2009",
+      "distribution_policy": "Accumulating",
+      "fund_domicile": "Ireland",
+      "fund_provider": "iShares"
+  },
+  "scraped_at": "2026-11-07T10:00:00Z"  # UTC ISO-8601 timestamp
+}
+```
+
+### Normalization rules
+
+- All percentage strings (`"5.79%"`, `"5,79%"`) are converted to `float`.
+  - Italian pages use `","` as decimal separator → replace with `"."` first.
+- `num_holdings` is `int` (locale thousands separators removed).
+- Keys in `general` use `snake_case`.
+- Missing values are `None` (not `"-"`).
+- The function returns `-1` for unsupported language / bad ISIN format, matching
+  the existing error contract of `scrape()`.
+
+---
+
+## 3. Turso DB schema
+
+Turso is an edge-hosted instance of libSQL. It exposes an **HTTPS REST API**
+(`POST https://<db-host>/v2/pipeline`) that accepts SQL statements as JSON.
+We will use it with `urllib` from the standard library (same approach as the
+scraper), avoiding new dependencies.
+
+### Tables
+
+```sql
+CREATE TABLE IF NOT EXISTS etfs (
+    isin              TEXT NOT NULL,
+    language          TEXT NOT NULL,
+    name              TEXT,
+    ticker            TEXT,
+    num_holdings      INTEGER,
+    top10_weight_pct  REAL,
+    index_name        TEXT,
+    investment_focus  TEXT,
+    fund_size         TEXT,
+    ter               TEXT,
+    replication       TEXT,
+    legal_structure   TEXT,
+    strategy_risk     TEXT,
+    sustainable       TEXT,
+    fund_currency     TEXT,
+    currency_hedged   TEXT,
+    volatility_1y     TEXT,
+    launch_date       TEXT,
+    distribution_policy TEXT,
+    fund_domicile     TEXT,
+    fund_provider     TEXT,
+    scraped_at        TEXT NOT NULL,
+    PRIMARY KEY (isin, language)
+);
+
+CREATE TABLE IF NOT EXISTS etf_holdings (
+    isin          TEXT NOT NULL,
+    language      TEXT NOT NULL,
+    rank          INTEGER NOT NULL,
+    holding_name  TEXT NOT NULL,
+    weight_pct    REAL,
+    scraped_at    TEXT NOT NULL,
+    PRIMARY KEY (isin, language, rank)
+);
+
+CREATE TABLE IF NOT EXISTS etf_countries (   -- same shape for sectors
+    isin          TEXT NOT NULL,
+    language      TEXT NOT NULL,
+    rank          INTEGER NOT NULL,
+    country_name  TEXT NOT NULL,
+    weight_pct    REAL,
+    scraped_at    TEXT NOT NULL,
+    PRIMARY KEY (isin, language, rank)
+);
+
+CREATE TABLE IF NOT EXISTS etf_sectors (
+    isin          TEXT NOT NULL,
+    language      TEXT NOT NULL,
+    rank          INTEGER NOT NULL,
+    sector_name   TEXT NOT NULL,
+    weight_pct    REAL,
+    scraped_at    TEXT NOT NULL,
+    PRIMARY KEY (isin, language, rank)
+);
+
+CREATE TABLE IF NOT EXISTS scrape_history (
+    id            TEXT PRIMARY KEY,      -- uuid4 hex
+    isin          TEXT NOT NULL,
+    language      TEXT NOT NULL,
+    scraped_at    TEXT NOT NULL,
+    num_holdings  INTEGER,
+    top10_weight_pct REAL
+);
+```
+
+`rank` maps to `WITHOUT ROWID`-friendly composite primary keys. External keys are
+not enforced by FK constraints at first (keeps migrations simple), but every write
+is performed inside one upsert batch for the same ISIN.
+
+### Write strategy
+
+- One scrape → one connection batch (Turso pipeline supports multiple statements
+  per HTTP request).
+- `INSERT ... ON CONFLICT DO UPDATE` (upsert) for `etfs`, and delete-then-insert
+  for holdrows rows of the same `(isin, language)` (simpler and idempotent than
+  per-row upserts when ranks change).
+- One row appended to `scrape_history` per scrape.
+
+### Credentials
+
+- Read from environment variables only:
+  - `TURSO_URL` — e.g. `https://mydb-xxxx.turso.io`
+  - `TURSO_TOKEN` — auth token (Turso uses a Bearer JWT)
+- Never hardcode or commit them. Add `.env` (if used) to `.gitignore`.
+
+---
+
+## 4. Files to create / modify
+
+| File | Action | Content |
+|------|--------|---------|
+| `docs/implementation-plan.md` | create | This document |
+| `src/data_models.py` | create | `normalise(raw: dict) -> dict` + helpers (`_pct_to_float`, `_snake_case`, etc.) |
+| `src/turso_store.py` | create | Turso HTTP client: `init_schema()`, `store_etf(data: dict)`, `get_etf(isin, language)`, `history(isin)` |
+| `src/JustETFScraper_modern.py` | modify | Add `getDataDict(isin, language)`; keep `scrape()` unchanged; add internal raw-data access helper `_get_parsed_data()` already exists |
+| `src/store_example.py` | create | End-to-end demo: scrape → `getDataDict` → `store_etf` → query back |
+| `resources/` | cleanup | Delete debug `etf_<ISIN>_<lang>.html` files; keep pattern of emptying `etf.html` after use |
+| `README.md` | modify | Document the new functions, env vars and Turso setup |
+| `.gitignore` | verify | Ensure `.env` ignored |
+
+---
+
+## 5. Turso HTTP API – request/response conventions
+
+```http
+POST {TURSO_URL}/v2/pipeline
+Authorization: Bearer {TURSO_TOKEN}
+Content-Type: application/json
+
+{
+  "requests": [
+    {"type": "execute", "stmt": {"sql": "SELECT 1"}},
+    {"type": "close"}
+  ]
+}
+```
+
+Response body contains per-statement results with `rows` (array). Implementation
+notes:
+
+- Use `urllib.request` with the same browser-like headers used for scraping (this
+  worked for JustETF; Turso is a normal API so a simple default UA is fine).
+- Wrap all calls in try/except that surfaces HTTP errors as a readable message
+  consistent with the scraper's style (`return -1` on failure, no exceptions
+  leaked to callers).
+- Retry once on transient network errors before failing.
+
+---
+
+## 6. Implementation order
+
+1. `src/data_models.py` – normalization layer + unit checks with fixture HTML
+   (no network).
+2. `getDataDict()` in `JustETFScraper_modern.py` – wire normalization to parser
+   output; test with ISINs `IE00B4L5Y983` (en/it) and `IE00B4ND3602` (no holdings).
+3. `src/turso_store.py` – schema init + upsert logic (guarded by env vars;
+   skip gracefully with a warning if credentials missing).
+4. `src/store_example.py` – demo script wiring everything together.
+5. Verify persistence: query rows back through `get_etf()` after storing.
+6. Docs + cleanup.
+
+---
+
+## 7. Test matrix
+
+| Case | Verifies |
+|------|----------|
+| `getDataDict("IE00B4L5Y983", "en")` | full normalisation, types, 10 holdings |
+| `getDataDict("IE00B4L5Y983", "it")` | decimal comma → float conversion |
+| `getDataDict("IE00B4ND3602", "en")` | ETF without holdings → empty lists, `None` counts |
+| `getDataDict("IE00B4L5Y983", "de")` | unsupported language → `-1` |
+| `getDataDict("I000B4L5Y983", "en")` | bad ISIN format → `-1` |
+| `getDataDict("IE69B4L5Y983", "en")` | non-existent ISIN → `-1` |
+| store → retrieve same ISIN twice | upsert does not duplicate rows |
+| store gold ETC then MSCI World | heterogeneous ETF types coexist |
+| env vars missing | graceful skip/warning, no crash |
+
+---
+
+## 8. Assumptions & decisions
+
+- **Backwards compatibility**: `scrape()` signature and string output unchanged;
+  structured access is a new function.
+- **Turso over SQLite-file**: user explicitly wants an external DB. The HTTP API
+  keeps the project dependency-free (no `libsql` pip package needed). If we later
+  want offline mode, a local SQLite mirror could be added behind the same
+  `turso_store` interface.
+- **Historical data**: `scrape_history` keeps one row per scrape so fund size /
+  top-10 weight evolution can be analysed later without schema changes.
+- **Language as part of the key**: en/it scrapes of the same ISIN are stored
+  separately (tickers differ per market, e.g. IWDA vs SWDA).
+- **No ORMs / no pandas** – stdlib only, consistent with the project's style.

@@ -14,7 +14,7 @@ There are two versions of the software: one in Italian and one in English. Only 
 - Parsing the HTML and extracting all relevant data for a given ETF’s ISIN
 - Support for both English and Italian pages, with customized output for each language
 - Structured data access via `getDataDict()` (dict / JSON-serializable)
-- Optional persistence of each scrape on an external **Turso DB** (libSQL)
+- Optional persistence of each scrape on an external **PostgreSQL** database (Aiven.io)
 - Public JSON **HTTP API** (FastAPI) with caching, CORS and rate limiting
 
 ## Issues
@@ -69,44 +69,48 @@ core: instead of `-1` it raises `InvalidISINError`,
 `UpstreamError` (all subclasses of `ETFError`). `getDataDict()` is a thin
 wrapper around it and keeps the old `-1` contract.
 
-## Persistence on Turso DB (libSQL)
-Scraped data can be stored on a [Turso](https://turso.tech) database (edge-hosted libSQL / SQLite). Storing uses the Turso HTTP API with Python's standard library only — the project stays dependency-free.
+## Persistence on PostgreSQL (Aiven.io)
+Scraped data can be stored on a managed [PostgreSQL](https://www.postgresql.org) database. The recommended provider is [Aiven.io](https://aiven.io), which offers a free PostgreSQL plan. The store uses `psycopg` 3 with a thread-safe connection pool and keeps the same best-effort contract as before.
 
 ### Setup
-1. Create a free database and a token:
-   ```bash
-   turso db create justetf-scraper
-   turso db tokens create justetf-scraper
-   ```
-2. Set the credentials - either copy `.env.example` to `.env` at the project root and fill it in (recommended; `turso_store` picks it up automatically on import), or export the variables directly. Real environment variables always win over `.env` values, and `.env` is git-ignored, so credentials are never committed:
+1. Create a **PostgreSQL** service in the [Aiven console](https://console.aiven.io) (the free plan is enough).
+2. Copy the **Service URI** from the service overview.
+3. Set the credentials - either copy `.env.example` to `.env` at the project root and fill it in (recommended; `postgres_store` picks it up automatically on import), or export the variables directly. Real environment variables always win over `.env` values, and `.env` is git-ignored, so credentials are never committed:
    ```bash
    cp .env.example .env
    # then edit .env:
-   #   TURSO_URL=https://<db-name>-<org>.turso.io
-   #   TURSO_TOKEN=<token>
+   #   DATABASE_URL=postgres://avnadmin:<password>@<service>-<project>.aivencloud.com:<port>/defaultdb?sslmode=require
    ```
    ```bash
    # or without a .env file:
-   set TURSO_URL=https://<db-name>-<org>.turso.io     # Windows cmd
-   set TURSO_TOKEN=<token>
-   # (PowerShell: $env:TURSO_URL=... / bash: export TURSO_URL=...)
+   set DATABASE_URL=postgres://avnadmin:<password>@...   # Windows cmd
+   # (PowerShell: $env:DATABASE_URL=... / bash: export DATABASE_URL=...)
    ```
+4. If the Aiven **allowed IP addresses** list is enabled, add the egress IP of the server running the API. Otherwise leave public access enabled.
+5. TLS is enforced automatically: `sslmode=require` is added when the URI does not specify one. For strict checks set `PGSSLMODE=verify-full` and `PGSSLROOTCERT=./ca.pem` (the CA certificate downloaded from Aiven).
+
+The standard libpq variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`) can be used instead of `DATABASE_URL`.
 
 ### Usage
 ```python
-import turso_store
+import postgres_store
 
-turso_store.init_schema()            # creates the tables (idempotent)
-turso_store.store_etf(data)          # upsert one scrape (data = getDataDict output)
-turso_store.get_etf("IE00B4L5Y983", "en")  # read the latest snapshot back
-turso_store.history("IE00B4L5Y983")         # all stored scrapes (trend analysis)
+postgres_store.init_schema()            # creates the tables (idempotent)
+postgres_store.store_etf(data)          # upsert one scrape (data = getDataDict output)
+postgres_store.get_etf("IE00B4L5Y983", "en")  # read the latest snapshot back
+postgres_store.history("IE00B4L5Y983")         # all stored scrapes (trend analysis)
+postgres_store.close_pool()             # close the pool on shutdown
 ```
 
-Every scrape performs one upsert into `etfs` (primary key `(isin, language)`),
-delete-then-insert of the holdings/countries/sectors rows, and appends one row
-to `scrape_history`. End-to-end demo: `python store_example.py [ISIN] [language]`.
+Every scrape performs one transaction: an upsert into `etfs` (primary key
+`(isin, language)`), delete-then-insert of the holdings/countries/sectors rows,
+and an append to `scrape_history`. End-to-end demo:
+`python src/store_example.py [ISIN] [language]`.
 When the credentials are missing the store functions skip gracefully with a
 warning instead of crashing.
+
+`scraped_at` is stored as `TIMESTAMPTZ` and converted to/from ISO-8601 `...Z`
+at the store boundary, so the JSON response shape does not change.
 
 ### Tables
 | Table | Content | Key |
@@ -120,7 +124,7 @@ warning instead of crashing.
 
 ## HTTP API (FastAPI)
 The scraper can be exposed as a public JSON HTTP API. The API is a thin
-FastAPI layer on top of the existing scraper and Turso store; the scraper
+FastAPI layer on top of the existing scraper and PostgreSQL store; the scraper
 itself stays dependency-free.
 
 ### Install and run
@@ -140,17 +144,17 @@ uvicorn api:app --app-dir src --reload
 | Method | Route | Description |
 |--------|-------|-------------|
 | GET | `/` | Service info + link to `/docs` |
-| GET | `/health` | `{status, turso_configured, cache_ttl, version}` |
+| GET | `/health` | `{status, database_configured, database, cache_ttl, version}` |
 | GET | `/languages` | `{"languages":["en","it"],"default":"en"}` |
 | GET | `/etf/{isin}` | Structured ETF data (same shape as `getDataDict()`) |
-| GET | `/etf/{isin}/history` | Scrape history from Turso (newest first) |
+| GET | `/etf/{isin}/history` | Scrape history from PostgreSQL (newest first) |
 
 `/etf/{isin}` query parameters:
 
 | Parameter | Meaning |
 |-----------|---------|
 | `language` | `en` or `it`; falls back to `Accept-Language`, then `en` |
-| `fresh` | `true` bypasses both the Turso snapshot and the in-memory cache |
+| `fresh` | `true` bypasses both the PostgreSQL snapshot and the in-memory cache |
 | `max_age` | Per-request TTL override in seconds (`0`–`86400`) |
 
 ### Examples
@@ -164,17 +168,17 @@ Successful `/etf/{isin}` responses carry metadata headers:
 
 | Header | Meaning |
 |--------|---------|
-| `X-Data-Source` | `cache` (Turso or in-memory) or `scrape` (live JustETF) |
+| `X-Data-Source` | `cache` (PostgreSQL or in-memory) or `scrape` (live JustETF) |
 | `X-Cached-At` | ISO-8601 snapshot timestamp (cache hits) |
 | `Cache-Control` | `public, max-age=<remaining TTL>` |
 | `Access-Control-Expose-Headers` | Exposes `X-Data-Source` and `X-Cached-At` to browsers |
 
 ### Cache and concurrency
-1. **Turso snapshot** — if `scraped_at` is within `ETF_API_CACHE_TTL` it is
+1. **PostgreSQL snapshot** — if `scraped_at` is within `ETF_API_CACHE_TTL` it is
    served instantly (`X-Data-Source: cache`).
 2. **In-memory cache** — parsed pages are kept per process with the same TTL.
-3. **Live scrape** — only when both caches are stale; the result is stored on
-   Turso best-effort. A database outage never breaks `/etf/{isin}`.
+3. **Live scrape** — only when both caches are stale; the result is stored in
+   PostgreSQL best-effort. A database outage never breaks `/etf/{isin}`.
 
 Simultaneous requests for the same `(isin, language)` are serialized to avoid
 cache stampedes, and at most `ETF_API_SCRAPE_CONCURRENCY` upstream scrapes run
@@ -187,7 +191,7 @@ at once. If the queue is saturated the API returns `503` with `Retry-After`.
 | ISIN not on JustETF | `404` |
 | JustETF timeout | `504` |
 | Other upstream failure (403/5xx/network) | `502` |
-| Turso unavailable on `/etf/{isin}/history` | `503` |
+| Database unavailable on `/etf/{isin}/history` | `503` |
 | Rate limit exceeded | `429` + `Retry-After` |
 | Unexpected error | `500` (no traceback leaked) |
 
@@ -203,11 +207,21 @@ the real environment:
 | `ETF_API_UPSTREAM_TIMEOUT` | `15` | JustETF request timeout in seconds |
 | `ETF_API_CORS_ORIGINS` | `*` | Comma-separated allowed origins |
 | `ETF_API_TRUST_PROXY` | `false` | Honour `X-Forwarded-For` behind a proxy |
+| `DATABASE_URL` | — | Aiven Service URI (or `PGHOST`/`PG*` fallback) |
+| `DB_POOL_MIN` | `1` | Minimum pooled PostgreSQL connections |
+| `DB_POOL_MAX` | `5` | Maximum pooled PostgreSQL connections |
+| `DB_POOL_TIMEOUT` | `10` | Seconds to wait for a pooled connection |
+| `DB_CONNECT_TIMEOUT` | `10` | Seconds for the initial connection |
+| `PGSSLMODE` | `require` | TLS mode (`verify-full` for strict checks) |
+| `PGSSLROOTCERT` | — | Path to Aiven `ca.pem` with `verify-full` |
 
 ### Deployment notes
 - The rate limiter is **per process**. Run with `--workers 1` initially (the
-  Turso cache is already shared across processes); use Redis for a shared
+  PostgreSQL cache is already shared across processes); use Redis for a shared
   limiter if you scale horizontally.
+- Add the API server's egress IP to the Aiven *allowed IP addresses* list when
+  that feature is enabled. `DB_POOL_MAX=5` keeps the connection count within
+  the free plan's limits.
 - Terminate TLS with a reverse proxy (Caddy/Nginx) and manage the process with
   systemd or a container.
 - Set `ETF_API_TRUST_PROXY=true` only when the service sits behind a trusted
@@ -218,7 +232,9 @@ the real environment:
 pip install -r requirements-dev.txt
 pytest tests
 ```
-The tests are network-free: the scraper and Turso store are mocked.
+The tests are network-free: the scraper and PostgreSQL store are mocked.
+Set `POSTGRES_TEST_DATABASE_URL` to also run the opt-in integration test
+against a real database.
 
 
 ## Execution time of all cases before the program returns

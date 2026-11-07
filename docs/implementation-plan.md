@@ -1,8 +1,11 @@
-# Implementation Plan: Structured Data & Turso DB Persistence
+# Implementation Plan: Structured Data & PostgreSQL Persistence
 
 This document describes the plan to (1) expose ETF data as clean, structured Python
 objects instead of formatted strings, and (2) persist scraped data into an external
-**Turso DB** (libSQL / SQLite-compatible edge database).
+managed **PostgreSQL** database (Aiven.io).
+
+> The original implementation used Turso (libSQL). It was replaced by PostgreSQL;
+> see `docs/postgres-migration-plan.md` for the migration decisions.
 
 ---
 
@@ -11,7 +14,7 @@ objects instead of formatted strings, and (2) persist scraped data into an exter
 | # | Goal | Status |
 |---|------|--------|
 | 1 | Add `getDataDict(isin, language)` returning structured data (dict / JSON-serializable) | ✅ Done |
-| 2 | Persist data to Turso DB with an upsert-based schema | ✅ Done |
+| 2 | Persist data to PostgreSQL with an upsert-based schema | ✅ Done |
 | 3 | Keep backward compatibility: `scrape()` keeps returning the formatted string | ✅ Done |
 | 4 | Clean up debug HTML artifacts in `resources/` | ✅ Done |
 
@@ -37,13 +40,13 @@ objects instead of formatted strings, and (2) persist scraped data into an exter
   unchanged; shared `_validate_input()` helper. Bonus bugfix: the holdings
   count parser now accepts `.` as a thousands separator (Italian pages
   previously returned e.g. `249` instead of `1249`).
-- `src/turso_store.py` — Turso HTTP client (`init_schema`, `store_etf`,
-  `get_etf`, `history`); stdlib-only, retries once on transient errors,
-  skips gracefully without `TURSO_URL`/`TURSO_TOKEN`.
+- `src/postgres_store.py` — PostgreSQL client (`init_schema`, `store_etf`,
+  `get_etf`, `history`, `close_pool`); psycopg 3 connection pool, skips
+  gracefully without `DATABASE_URL`/`PGHOST`.
 - `src/store_example.py` — end-to-end demo (`python src/store_example.py [ISIN] [language]`).
 - `resources/` — debug `etf_<ISIN>_<lang>.html` files removed (fixtures for the
   offline self-tests now need to be regenerated with `getFile()` when needed).
-- `README.md` — documents `getDataDict`, env vars and Turso setup.
+- `README.md` — documents `getDataDict`, env vars and PostgreSQL/Aiven setup.
 
 ---
 
@@ -105,12 +108,12 @@ objects instead of formatted strings, and (2) persist scraped data into an exter
 
 ---
 
-## 3. Turso DB schema
+## 3. PostgreSQL schema
 
-Turso is an edge-hosted instance of libSQL. It exposes an **HTTPS REST API**
-(`POST https://<db-host>/v2/pipeline`) that accepts SQL statements as JSON.
-We will use it with `urllib` from the standard library (same approach as the
-scraper), avoiding new dependencies.
+The store uses `psycopg` 3 with `psycopg_pool` (synchronous). Endpoints are
+`def` functions, so FastAPI already runs them in a threadpool; the pool is
+thread-safe and avoids a TLS handshake on every request. Aiven requires TLS,
+so `sslmode=require` is added when the DSN does not specify one.
 
 ### Tables
 
@@ -121,7 +124,7 @@ CREATE TABLE IF NOT EXISTS etfs (
     name              TEXT,
     ticker            TEXT,
     num_holdings      INTEGER,
-    top10_weight_pct  REAL,
+    top10_weight_pct  DOUBLE PRECISION,
     index_name        TEXT,
     investment_focus  TEXT,
     fund_size         TEXT,
@@ -137,7 +140,7 @@ CREATE TABLE IF NOT EXISTS etfs (
     distribution_policy TEXT,
     fund_domicile     TEXT,
     fund_provider     TEXT,
-    scraped_at        TEXT NOT NULL,
+    scraped_at        TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (isin, language)
 );
 
@@ -146,8 +149,8 @@ CREATE TABLE IF NOT EXISTS etf_holdings (
     language      TEXT NOT NULL,
     rank          INTEGER NOT NULL,
     holding_name  TEXT NOT NULL,
-    weight_pct    REAL,
-    scraped_at    TEXT NOT NULL,
+    weight_pct    DOUBLE PRECISION,
+    scraped_at    TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (isin, language, rank)
 );
 
@@ -156,8 +159,8 @@ CREATE TABLE IF NOT EXISTS etf_countries (   -- same shape for sectors
     language      TEXT NOT NULL,
     rank          INTEGER NOT NULL,
     country_name  TEXT NOT NULL,
-    weight_pct    REAL,
-    scraped_at    TEXT NOT NULL,
+    weight_pct    DOUBLE PRECISION,
+    scraped_at    TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (isin, language, rank)
 );
 
@@ -166,8 +169,8 @@ CREATE TABLE IF NOT EXISTS etf_sectors (
     language      TEXT NOT NULL,
     rank          INTEGER NOT NULL,
     sector_name   TEXT NOT NULL,
-    weight_pct    REAL,
-    scraped_at    TEXT NOT NULL,
+    weight_pct    DOUBLE PRECISION,
+    scraped_at    TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (isin, language, rank)
 );
 
@@ -175,30 +178,41 @@ CREATE TABLE IF NOT EXISTS scrape_history (
     id            TEXT PRIMARY KEY,      -- uuid4 hex
     isin          TEXT NOT NULL,
     language      TEXT NOT NULL,
-    scraped_at    TEXT NOT NULL,
+    scraped_at    TIMESTAMPTZ NOT NULL,
     num_holdings  INTEGER,
-    top10_weight_pct REAL
+    top10_weight_pct DOUBLE PRECISION
 );
+
+CREATE INDEX IF NOT EXISTS idx_etfs_scraped_at
+    ON etfs (scraped_at);
+
+CREATE INDEX IF NOT EXISTS idx_history_isin_lang_scraped
+    ON scrape_history (isin, language, scraped_at DESC);
 ```
 
-`rank` maps to `WITHOUT ROWID`-friendly composite primary keys. External keys are
-not enforced by FK constraints at first (keeps migrations simple), but every write
-is performed inside one upsert batch for the same ISIN.
+External keys are not enforced by FK constraints at first (keeps migrations
+simple), but every write is performed inside one transaction for the same ISIN.
+`rank` is a valid, non-reserved column name in PostgreSQL.
 
 ### Write strategy
 
-- One scrape → one connection batch (Turso pipeline supports multiple statements
-  per HTTP request).
+- One scrape → one transaction (`with pool.connection()`): all statements
+  commit together or roll back together.
 - `INSERT ... ON CONFLICT DO UPDATE` (upsert) for `etfs`, and delete-then-insert
-  for holdrows rows of the same `(isin, language)` (simpler and idempotent than
-  per-row upserts when ranks change).
+  for the holdings/countries/sectors rows of the same `(isin, language)`
+  (simpler and idempotent than per-row upserts when ranks change).
 - One row appended to `scrape_history` per scrape.
+- `%s` placeholders instead of `?`; `EXCLUDED.col` instead of `excluded.col`.
 
 ### Credentials
 
 - Read from environment variables only:
-  - `TURSO_URL` — e.g. `https://mydb-xxxx.turso.io`
-  - `TURSO_TOKEN` — auth token (Turso uses a Bearer JWT)
+  - `DATABASE_URL` — Aiven Service URI (preferred), e.g.
+    `postgres://avnadmin:<password>@<service>-<project>.aivencloud.com:<port>/defaultdb?sslmode=require`
+  - or the libpq variables `PGHOST`, `PGPORT`, `PGUSER`, `PGPASSWORD`, `PGDATABASE`
+  - `PGSSLMODE` / `PGSSLROOTCERT` for strict TLS (`verify-full` + Aiven `ca.pem`)
+- Pool tuning: `DB_POOL_MIN` (1), `DB_POOL_MAX` (5), `DB_POOL_TIMEOUT` (10),
+  `DB_CONNECT_TIMEOUT` (10).
 - Never hardcode or commit them. Add `.env` (if used) to `.gitignore`.
 
 ---
@@ -209,39 +223,26 @@ is performed inside one upsert batch for the same ISIN.
 |------|--------|---------|
 | `docs/implementation-plan.md` | create | This document |
 | `src/data_models.py` | create | `normalise(raw: dict) -> dict` + helpers (`_pct_to_float`, `_snake_case`, etc.) |
-| `src/turso_store.py` | create | Turso HTTP client: `init_schema()`, `store_etf(data: dict)`, `get_etf(isin, language)`, `history(isin)` |
+| `src/postgres_store.py` | create | PostgreSQL client: `init_schema()`, `store_etf(data: dict)`, `get_etf(isin, language)`, `history(isin)`, `close_pool()` |
 | `src/JustETFScraper_modern.py` | modify | Add `getDataDict(isin, language)`; keep `scrape()` unchanged; add internal raw-data access helper `_get_parsed_data()` already exists |
 | `src/store_example.py` | create | End-to-end demo: scrape → `getDataDict` → `store_etf` → query back |
 | `resources/` | cleanup | Delete debug `etf_<ISIN>_<lang>.html` files; keep pattern of emptying `etf.html` after use |
-| `README.md` | modify | Document the new functions, env vars and Turso setup |
+| `README.md` | modify | Document the new functions, env vars and PostgreSQL/Aiven setup |
 | `.gitignore` | verify | Ensure `.env` ignored |
 
 ---
 
-## 5. Turso HTTP API – request/response conventions
+## 5. PostgreSQL driver and connection handling
 
-```http
-POST {TURSO_URL}/v2/pipeline
-Authorization: Bearer {TURSO_TOKEN}
-Content-Type: application/json
-
-{
-  "requests": [
-    {"type": "execute", "stmt": {"sql": "SELECT 1"}},
-    {"type": "close"}
-  ]
-}
-```
-
-Response body contains per-statement results with `rows` (array). Implementation
-notes:
-
-- Use `urllib.request` with the same browser-like headers used for scraping (this
-  worked for JustETF; Turso is a normal API so a simple default UA is fine).
-- Wrap all calls in try/except that surfaces HTTP errors as a readable message
-  consistent with the scraper's style (`return -1` on failure, no exceptions
-  leaked to callers).
-- Retry once on transient network errors before failing.
+- `ConnectionPool` is created lazily (lock-protected singleton), with
+  `row_factory=dict_row` and `application_name=justetf-api`.
+- `close_pool()` is called from the FastAPI `lifespan` on shutdown.
+- Public functions keep the scraper's style: readable printed message,
+  `return -1` on failure, no exceptions leaked to callers.
+- Timestamps: `TIMESTAMPTZ` in the database; conversion to/from ISO-8601
+  `...Z` happens at the store boundary so the JSON contract is unchanged.
+- The pool is thread-safe, which matches the synchronous (`def`) endpoints
+  running in Starlette's threadpool.
 
 ---
 
@@ -251,7 +252,7 @@ notes:
    (no network).
 2. `getDataDict()` in `JustETFScraper_modern.py` – wire normalization to parser
    output; test with ISINs `IE00B4L5Y983` (en/it) and `IE00B4ND3602` (no holdings).
-3. `src/turso_store.py` – schema init + upsert logic (guarded by env vars;
+3. `src/postgres_store.py` – schema init + upsert logic (guarded by env vars;
    skip gracefully with a warning if credentials missing).
 4. `src/store_example.py` – demo script wiring everything together.
 5. Verify persistence: query rows back through `get_etf()` after storing.
@@ -279,10 +280,10 @@ notes:
 
 - **Backwards compatibility**: `scrape()` signature and string output unchanged;
   structured access is a new function.
-- **Turso over SQLite-file**: user explicitly wants an external DB. The HTTP API
-  keeps the project dependency-free (no `libsql` pip package needed). If we later
-  want offline mode, a local SQLite mirror could be added behind the same
-  `turso_store` interface.
+- **PostgreSQL over SQLite-file**: user explicitly wants an external, managed DB.
+  `psycopg` 3 + `psycopg_pool` add one dependency but provide TLS, pooling and
+  proper `TIMESTAMPTZ` support. If offline mode is needed later, a local SQLite
+  mirror could be added behind the same `postgres_store` interface.
 - **Historical data**: `scrape_history` keeps one row per scrape so fund size /
   top-10 weight evolution can be analysed later without schema changes.
 - **Language as part of the key**: en/it scrapes of the same ISIN are stored

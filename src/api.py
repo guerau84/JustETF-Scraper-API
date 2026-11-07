@@ -116,7 +116,7 @@ def get_etf(request: Request,
     Return structured ETF data.
 
     - `language`: en/it; falls back to Accept-Language, then "en"
-    - `fresh=true`: bypass the Turso snapshot and the in-memory cache
+    - `fresh=true`: bypass the PostgreSQL snapshot and the in-memory cache
     - `max_age`: per-request TTL override in seconds (0-86400)
     """
     resolved_language = _resolve_language(
@@ -175,8 +175,8 @@ def _register_exception_handlers(app: FastAPI) -> None:
     async def upstream_handler(request: Request, exc: Exception):
         return _error(502, str(exc))
 
-    @app.exception_handler(api_service.TursoUnavailableError)
-    async def turso_handler(request: Request, exc: Exception):
+    @app.exception_handler(api_service.DatabaseUnavailableError)
+    async def database_handler(request: Request, exc: Exception):
         return _error(503, str(exc))
 
     @app.exception_handler(api_service.ServerBusyError)
@@ -197,7 +197,10 @@ def _register_exception_handlers(app: FastAPI) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     api_service.init_schema()
-    yield
+    try:
+        yield
+    finally:
+        api_service.close_store()
 
 
 def create_app() -> FastAPI:
@@ -205,7 +208,7 @@ def create_app() -> FastAPI:
     application = FastAPI(
         title="JustETF Scraper API",
         description=(
-            "Structured JSON API for JustETF data, backed by a Turso "
+            "Structured JSON API for JustETF data, backed by a PostgreSQL "
             "cache with TTL and a live scraper fallback."
         ),
         version=VERSION,

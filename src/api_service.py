@@ -5,16 +5,16 @@ api_service - business logic for the JustETF HTTP API.
 This module deliberately does not import FastAPI: it can be used (and tested)
 without the web framework. It implements the cache-first strategy:
 
-1. Turso persistent snapshot (fresh within the TTL)  -> instant response
-2. In-memory scraper cache (fresh within the TTL)    -> no network
-3. Live JustETF scrape                               -> store best-effort
+1. PostgreSQL persistent snapshot (fresh within the TTL) -> instant response
+2. In-memory scraper cache (fresh within the TTL)       -> no network
+3. Live JustETF scrape                                  -> store best-effort
 
 Additional concurrency controls:
 - a per-(isin, language) lock to prevent cache stampedes
 - a global semaphore limiting concurrent upstream scrapes
 
 Failures are raised as typed exceptions; `api.py` maps them to HTTP status
-codes. Turso is always best-effort: a database outage never breaks `/etf`.
+codes. The database is always best-effort: an outage never breaks `/etf`.
 """
 import logging
 import os
@@ -23,9 +23,9 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-# Import turso_store first: it loads `.env` at import time, so the scraper
+# Import postgres_store first: it loads `.env` at import time, so the scraper
 # picks up ETF_API_* settings from the same file.
-import turso_store  # noqa: E402  (import order is intentional)
+import postgres_store as db_store  # noqa: E402  (import order is intentional)
 import JustETFScraper_modern as scraper  # noqa: E402
 
 logger = logging.getLogger("justetf.api")
@@ -59,8 +59,8 @@ class ServerBusyError(Exception):
     """Too many concurrent upstream scrapes; ask the client to retry."""
 
 
-class TursoUnavailableError(Exception):
-    """Turso is not configured or the database could not be reached."""
+class DatabaseUnavailableError(Exception):
+    """The database is not configured or could not be reached."""
 
 
 # =============================================================================
@@ -127,55 +127,64 @@ def _iso_from_epoch(timestamp: float) -> str:
 
 
 # =============================================================================
-# Turso helpers (best-effort)
+# Database helpers (best-effort)
 # =============================================================================
 
-def turso_configured() -> bool:
-    return turso_store.is_configured()
+def database_configured() -> bool:
+    return db_store.is_configured()
 
 
 def init_schema() -> int:
-    """Create the Turso tables on startup. Never raises."""
-    if not turso_store.is_configured():
+    """Create the PostgreSQL tables on startup. Never raises."""
+    if not db_store.is_configured():
         return 0
     try:
-        result = turso_store.init_schema()
+        result = db_store.init_schema()
         if result == -1:
-            logger.warning("Turso schema initialization failed")
+            logger.warning("PostgreSQL schema initialization failed")
         return result
     except Exception:
-        logger.warning("Turso schema initialization raised", exc_info=True)
+        logger.warning("PostgreSQL schema initialization raised", exc_info=True)
         return -1
 
 
-def _turso_get(isin: str, language: str) -> Optional[Dict]:
+def _db_get(isin: str, language: str) -> Optional[Dict]:
     """Read a snapshot; return None on miss/failure (best-effort)."""
-    if not turso_store.is_configured():
+    if not db_store.is_configured():
         return None
     try:
-        snapshot = turso_store.get_etf(isin, language)
+        snapshot = db_store.get_etf(isin, language)
     except Exception:
-        logger.warning("Turso get_etf failed for %s/%s", isin, language,
+        logger.warning("PostgreSQL get_etf failed for %s/%s", isin, language,
                        exc_info=True)
         return None
     if isinstance(snapshot, dict):
         return snapshot
     if snapshot == -1:
-        logger.warning("Turso get_etf returned an error for %s/%s", isin, language)
+        logger.warning("PostgreSQL get_etf returned an error for %s/%s",
+                       isin, language)
     return None
 
 
-def _turso_store(data: Dict) -> None:
+def _db_store(data: Dict) -> None:
     """Persist a snapshot; failures are logged but never propagated."""
-    if not turso_store.is_configured():
+    if not db_store.is_configured():
         return
     try:
-        if turso_store.store_etf(data) == -1:
-            logger.warning("Turso store_etf failed for %s/%s",
+        if db_store.store_etf(data) == -1:
+            logger.warning("PostgreSQL store_etf failed for %s/%s",
                            data.get("isin"), data.get("language"))
     except Exception:
-        logger.warning("Turso store_etf raised for %s/%s",
+        logger.warning("PostgreSQL store_etf raised for %s/%s",
                        data.get("isin"), data.get("language"), exc_info=True)
+
+
+def close_store() -> None:
+    """Close the database pool on application shutdown. Never raises."""
+    try:
+        db_store.close_pool()
+    except Exception:
+        logger.warning("Closing the PostgreSQL pool failed", exc_info=True)
 
 
 # =============================================================================
@@ -207,7 +216,7 @@ def get_etf(isin: str, language: str, fresh: bool = False,
 
     # 1. Persistent cache (skipped when the client explicitly asks for fresh data)
     if not fresh:
-        snapshot = _turso_get(isin, language)
+        snapshot = _db_get(isin, language)
         if snapshot is not None:
             age = _age_seconds(snapshot.get("scraped_at"))
             if age is not None and age <= ttl:
@@ -231,7 +240,7 @@ def get_etf(isin: str, language: str, fresh: bool = False,
 
         # Only a real scrape is persisted; cache hits are already stored.
         if not from_cache:
-            _turso_store(data)
+            _db_store(data)
 
         age = max(0.0, time.time() - float(fetched_at))
         if fresh:
@@ -250,24 +259,25 @@ def get_history(isin: str, language: Optional[str] = None) -> List[Dict]:
     """
     Return the stored scrape history for an ISIN.
 
-    Raises TursoUnavailableError when Turso is not configured or unreachable.
+    Raises DatabaseUnavailableError when the database is not configured or
+    unreachable.
     """
     isin = (isin or "").upper()
     language = (language or "").lower() if language else None
     # Validate the ISIN (and language, when given) before touching the DB.
     scraper.validate(isin, language or "en")
 
-    if not turso_store.is_configured():
-        raise TursoUnavailableError("Turso is not configured")
+    if not db_store.is_configured():
+        raise DatabaseUnavailableError("Database is not configured")
 
     try:
-        rows = turso_store.history(isin, language)
+        rows = db_store.history(isin, language)
     except Exception as exc:
-        logger.warning("Turso history failed for %s", isin, exc_info=True)
-        raise TursoUnavailableError("Turso is unavailable") from exc
+        logger.warning("PostgreSQL history failed for %s", isin, exc_info=True)
+        raise DatabaseUnavailableError("Database is unavailable") from exc
 
     if rows == -1 or rows == 0:
-        raise TursoUnavailableError("Turso is unavailable")
+        raise DatabaseUnavailableError("Database is unavailable")
     return rows or []
 
 
@@ -275,7 +285,8 @@ def health() -> Dict[str, Any]:
     """Health/configuration summary for GET /health."""
     return {
         "status": "ok",
-        "turso_configured": turso_store.is_configured(),
+        "database_configured": db_store.is_configured(),
+        "database": "postgres",
         "cache_ttl": CACHE_TTL_SECONDS,
         "version": API_VERSION,
     }

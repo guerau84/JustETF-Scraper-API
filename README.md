@@ -15,6 +15,7 @@ There are two versions of the software: one in Italian and one in English. Only 
 - Support for both English and Italian pages, with customized output for each language
 - Structured data access via `getDataDict()` (dict / JSON-serializable)
 - Optional persistence of each scrape on an external **Turso DB** (libSQL)
+- Public JSON **HTTP API** (FastAPI) with caching, CORS and rate limiting
 
 ## Issues
 - Unfortunately, it's not possible to determine if an ISIN exists or not. If the ISIN does not exist, the program will encounter a general error.
@@ -61,6 +62,12 @@ Normalization rules:
 - `general` keys use `snake_case`; missing values are `None` (not `"-"`)
 - Returns `-1` for unsupported language, bad ISIN format or non-existent ISIN
   (same error contract as `scrape()`)
+
+For programmatic use, `get_data(isin, language, max_age=None)` is the typed
+core: instead of `-1` it raises `InvalidISINError`,
+`UnsupportedLanguageError`, `ETFNotFoundError`, `UpstreamTimeoutError` or
+`UpstreamError` (all subclasses of `ETFError`). `getDataDict()` is a thin
+wrapper around it and keeps the old `-1` contract.
 
 ## Persistence on Turso DB (libSQL)
 Scraped data can be stored on a [Turso](https://turso.tech) database (edge-hosted libSQL / SQLite). Storing uses the Turso HTTP API with Python's standard library only — the project stays dependency-free.
@@ -109,6 +116,109 @@ warning instead of crashing.
 | `etf_countries` | top 5 countries, ranked | `(isin, language, rank)` |
 | `etf_sectors` | top 5 sectors, ranked | `(isin, language, rank)` |
 | `scrape_history` | one row per scrape | `id` (uuid4 hex) |
+
+
+## HTTP API (FastAPI)
+The scraper can be exposed as a public JSON HTTP API. The API is a thin
+FastAPI layer on top of the existing scraper and Turso store; the scraper
+itself stays dependency-free.
+
+### Install and run
+```bash
+pip install -r requirements.txt
+uvicorn api:app --app-dir src --host 0.0.0.0 --port 8000
+
+# development (auto-reload):
+uvicorn api:app --app-dir src --reload
+```
+
+- Swagger UI: `http://localhost:8000/docs`
+- ReDoc: `http://localhost:8000/redoc`
+- OpenAPI schema: `http://localhost:8000/openapi.json`
+
+### Endpoints
+| Method | Route | Description |
+|--------|-------|-------------|
+| GET | `/` | Service info + link to `/docs` |
+| GET | `/health` | `{status, turso_configured, cache_ttl, version}` |
+| GET | `/languages` | `{"languages":["en","it"],"default":"en"}` |
+| GET | `/etf/{isin}` | Structured ETF data (same shape as `getDataDict()`) |
+| GET | `/etf/{isin}/history` | Scrape history from Turso (newest first) |
+
+`/etf/{isin}` query parameters:
+
+| Parameter | Meaning |
+|-----------|---------|
+| `language` | `en` or `it`; falls back to `Accept-Language`, then `en` |
+| `fresh` | `true` bypasses both the Turso snapshot and the in-memory cache |
+| `max_age` | Per-request TTL override in seconds (`0`–`86400`) |
+
+### Examples
+```bash
+curl -s "http://localhost:8000/etf/IE00B4L5Y983?language=en" | jq
+curl -s -i "http://localhost:8000/etf/IE00B4L5Y983?fresh=true"
+curl -s "http://localhost:8000/etf/IE00B4L5Y983/history?language=en" | jq
+```
+
+Successful `/etf/{isin}` responses carry metadata headers:
+
+| Header | Meaning |
+|--------|---------|
+| `X-Data-Source` | `cache` (Turso or in-memory) or `scrape` (live JustETF) |
+| `X-Cached-At` | ISO-8601 snapshot timestamp (cache hits) |
+| `Cache-Control` | `public, max-age=<remaining TTL>` |
+| `Access-Control-Expose-Headers` | Exposes `X-Data-Source` and `X-Cached-At` to browsers |
+
+### Cache and concurrency
+1. **Turso snapshot** — if `scraped_at` is within `ETF_API_CACHE_TTL` it is
+   served instantly (`X-Data-Source: cache`).
+2. **In-memory cache** — parsed pages are kept per process with the same TTL.
+3. **Live scrape** — only when both caches are stale; the result is stored on
+   Turso best-effort. A database outage never breaks `/etf/{isin}`.
+
+Simultaneous requests for the same `(isin, language)` are serialized to avoid
+cache stampedes, and at most `ETF_API_SCRAPE_CONCURRENCY` upstream scrapes run
+at once. If the queue is saturated the API returns `503` with `Retry-After`.
+
+### Status codes
+| Case | HTTP |
+|------|------|
+| Invalid ISIN format / unsupported language | `400` |
+| ISIN not on JustETF | `404` |
+| JustETF timeout | `504` |
+| Other upstream failure (403/5xx/network) | `502` |
+| Turso unavailable on `/etf/{isin}/history` | `503` |
+| Rate limit exceeded | `429` + `Retry-After` |
+| Unexpected error | `500` (no traceback leaked) |
+
+### Configuration
+All variables are optional and can be set in `.env` (see `.env.example`) or in
+the real environment:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `ETF_API_CACHE_TTL` | `300` | Snapshot freshness in seconds |
+| `ETF_API_RATE_LIMIT` | `30` | Requests per minute per IP (`0` disables) |
+| `ETF_API_SCRAPE_CONCURRENCY` | `3` | Max simultaneous upstream scrapes |
+| `ETF_API_UPSTREAM_TIMEOUT` | `15` | JustETF request timeout in seconds |
+| `ETF_API_CORS_ORIGINS` | `*` | Comma-separated allowed origins |
+| `ETF_API_TRUST_PROXY` | `false` | Honour `X-Forwarded-For` behind a proxy |
+
+### Deployment notes
+- The rate limiter is **per process**. Run with `--workers 1` initially (the
+  Turso cache is already shared across processes); use Redis for a shared
+  limiter if you scale horizontally.
+- Terminate TLS with a reverse proxy (Caddy/Nginx) and manage the process with
+  systemd or a container.
+- Set `ETF_API_TRUST_PROXY=true` only when the service sits behind a trusted
+  reverse proxy, so the limiter sees the real client IP.
+
+### Tests
+```bash
+pip install -r requirements-dev.txt
+pytest tests
+```
+The tests are network-free: the scraper and Turso store are mocked.
 
 
 ## Execution time of all cases before the program returns

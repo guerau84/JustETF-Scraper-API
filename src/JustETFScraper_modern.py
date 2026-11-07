@@ -11,6 +11,8 @@ from urllib.error import HTTPError, URLError
 from html.parser import HTMLParser
 from typing import Dict, List, Optional, Any, Union
 
+from data_models import normalise
+
 
 # Constants
 USELESS_DATA = 184
@@ -151,10 +153,11 @@ class JustETFParser(HTMLParser):
             
         # Number of holdings
         elif testid == 'tl_etf-holdings_top-holdings_count':
-            # Format: "out of 1,249" - get the last number
-            matches = re.findall(r'[\d,]+', data)
+            # Format: "out of 1,249" (en) / "su 1.249" (it) - get the last number
+            # allow both ',' and '.' as thousand separators
+            matches = re.findall(r'[\d.,]+', data)
             if matches:
-                self.data['num_holdings'] = matches[-1].replace(',', '')
+                self.data['num_holdings'] = matches[-1].replace(',', '').replace('.', '')
                 
         # Fund size - capture text in the value cell
         elif self._in_fund_size_cell:
@@ -246,6 +249,19 @@ def _get_parsed_data(isin: str, language: str) -> Dict:
         html = _fetch_html(isin, language)
         _parsed_cache[cache_key] = _parse_html(html)
     return _parsed_cache[cache_key]
+
+
+def _validate_input(isin: str, language: str) -> bool:
+    """Validate language and ISIN format. Prints an error message on failure."""
+    language_lower = language.lower()
+    isin_upper = isin.upper()
+    if language_lower not in SUPPORTED_LANGUAGES:
+        print("\nERROR: The selected language is not implemented yet")
+        return False
+    if not ((len(isin_upper) == 12) and (not isin_upper[0].isnumeric()) and (not isin_upper[1].isnumeric())):
+        print("\nERROR: Bad ISIN format, please check the ISIN code")
+        return False
+    return True
 
 
 def _map_general_data(general: Dict, language: str) -> List[str]:
@@ -555,6 +571,52 @@ def getGeneralInformations(sInformations: Union[List[str], str], language: str, 
         return ["-"]
 
 
+def getDataDict(myISIN: str, myLanguage: str) -> Union[Dict, int]:
+    """
+    Scrape an ETF and return clean, structured data (dict / JSON-serializable)
+    instead of the formatted string produced by scrape().
+
+    Error contract matches scrape(): returns -1 for unsupported language,
+    bad ISIN format or non-existent ISIN.
+
+    Output shape (see data_models.normalise):
+    {
+      "isin", "language", "name", "ticker", "url",
+      "num_holdings": int | None,
+      "top_10_weight_pct": float | None,
+      "holdings":  [{"name", "weight_pct"}, ...] (max 10),
+      "countries": [{"name", "weight_pct"}, ...] (max 5),
+      "sectors":   [{"name", "weight_pct"}, ...] (max 5),
+      "general":   {snake_case keys -> string values},
+      "scraped_at": ISO-8601 UTC timestamp
+    }
+    """
+    try:
+        isin = myISIN.upper()
+        language = myLanguage.lower()
+
+        if not _validate_input(isin, language):
+            return -1
+
+        # Get all data from cache/fetch
+        data = _get_parsed_data(isin, language)
+
+        # Check if we got valid ETF data (not a search/error page)
+        if not data.get('name') or 'ETF Screener' in data.get('name', ''):
+            print("\nERROR: Unexpected error occurred, please verify the ISIN and retry")
+            return -1
+
+        return normalise(data, isin=isin, language=language)
+
+    except ValueError as e:
+        print(f"\nERROR: {e}")
+        return -1
+    except Exception as e:
+        print("\nERROR: Unexpected error occurred, please verify the ISIN and retry")
+        print(f"DEBUG: The error the program runned in is \"{e}\"")
+        return -1
+
+
 def scrape(myISIN: str, myLanguage: str) -> Union[str, int]:
     """
     Main scrape function - returns formatted string with all data
@@ -566,12 +628,7 @@ def scrape(myISIN: str, myLanguage: str) -> Union[str, int]:
         isin = myISIN.upper()
         language = myLanguage.lower()
         
-        if language not in SUPPORTED_LANGUAGES:
-            print("\nERROR: The selected language is not implemented yet")
-            return -1
-            
-        if not ((len(isin) == 12) and (not isin[0].isnumeric()) and (not isin[1].isnumeric())):
-            print("\nERROR: Bad ISIN format, please check the ISIN code")
+        if not _validate_input(isin, language):
             return -1
         
         # Get all data from cache/fetch

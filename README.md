@@ -148,6 +148,7 @@ uvicorn api:app --app-dir src --reload
 | GET | `/languages` | `{"languages":["en","it"],"default":"en"}` |
 | GET | `/etf/{isin}` | Structured ETF data (same shape as `getDataDict()`) |
 | GET | `/etf/{isin}/history` | Scrape history from PostgreSQL (newest first) |
+| GET | `/etfs/popular` | Popular ETFs from the JustETF home page (`en`/`it`) |
 
 `/etf/{isin}` query parameters:
 
@@ -172,6 +173,80 @@ Successful `/etf/{isin}` responses carry metadata headers:
 | `X-Cached-At` | ISO-8601 snapshot timestamp (cache hits) |
 | `Cache-Control` | `public, max-age=<remaining TTL>` |
 | `Access-Control-Expose-Headers` | Exposes `X-Data-Source` and `X-Cached-At` to browsers |
+
+### Popular ETFs: `GET /etfs/popular`
+Returns the "Popular ETFs and stocks" table of the JustETF home page as
+structured data (the ETF table only; the twin stocks table is ignored). It
+accepts the same `language`, `fresh` and `max_age` parameters and emits the
+same metadata headers as `/etf/{isin}`. The list is cached in memory per
+language (no PostgreSQL persistence in v1). Only `en` and `it` are supported:
+`es` (or any other language) returns `400`.
+
+```bash
+curl -s "http://localhost:8000/etfs/popular?language=en" | jq
+```
+
+```json
+{
+  "language": "en",
+  "source_url": "https://www.justetf.com/en/",
+  "scraped_at": "2026-12-23T10:00:00Z",
+  "count": 5,
+  "etfs": [
+    {
+      "rank": 1,
+      "isin": "IE00B4L5Y983",
+      "name": "iShares Core MSCI World UCITS ETF USD (Acc)",
+      "url": "https://www.justetf.com/en/etf-profile.html?isin=IE00B4L5Y983#overview",
+      "fund_size_m_eur": 131982,
+      "ter_pct": 0.2,
+      "return_1y_pct": 17.06
+    },
+    {
+      "rank": 2,
+      "isin": "IE00B5BMR087",
+      "name": "iShares Core S&P 500 UCITS ETF USD (Acc)",
+      "url": "https://www.justetf.com/en/etf-profile.html?isin=IE00B5BMR087#overview",
+      "fund_size_m_eur": 144207,
+      "ter_pct": 0.07,
+      "return_1y_pct": 17.59
+    },
+    {
+      "rank": 3,
+      "isin": "IE00BK5BQT80",
+      "name": "Vanguard FTSE All-World UCITS ETF (USD) Accumulating",
+      "url": "https://www.justetf.com/en/etf-profile.html?isin=IE00BK5BQT80#overview",
+      "fund_size_m_eur": 61557,
+      "ter_pct": 0.14,
+      "return_1y_pct": 17.1
+    },
+    {
+      "rank": 4,
+      "isin": "IE00B579F325",
+      "name": "Invesco Physical Gold ETC",
+      "url": "https://www.justetf.com/en/etf-profile.html?isin=IE00B579F325#overview",
+      "fund_size_m_eur": 23898,
+      "ter_pct": 0.12,
+      "return_1y_pct": -10.83
+    },
+    {
+      "rank": 5,
+      "isin": "DE000A27Z304",
+      "name": "Bitwise Physical Bitcoin ETP",
+      "url": "https://www.justetf.com/en/etf-profile.html?isin=DE000A27Z304#overview",
+      "fund_size_m_eur": 455,
+      "ter_pct": 2.0,
+      "return_1y_pct": -45.74
+    }
+  ]
+}
+```
+
+`rank` follows the order published by JustETF (never reordered by fund size)
+and `fund_size_m_eur` is the published amount in millions of euros. Numeric
+cells are interpreted according to `language` (`en`: `131,982` / `0.20%`;
+`it`: `131.982` / `0,20%`) and become `null` when the published cell is empty
+or a placeholder such as `-`.
 
 ### Cache and concurrency
 1. **PostgreSQL snapshot** — if `scraped_at` is within `ETF_API_CACHE_TTL` it is

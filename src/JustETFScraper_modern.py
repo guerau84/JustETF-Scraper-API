@@ -10,12 +10,13 @@ import socket
 import threading
 import time
 from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 from html.parser import HTMLParser
 from typing import Dict, List, Optional, Any, Tuple, Union
 
-from data_models import normalise
+from data_models import normalise, normalise_popular
 
 
 # Constants
@@ -69,6 +70,10 @@ class UpstreamTimeoutError(ETFError):
 
 class UpstreamError(ETFError):
     """Any other upstream failure (HTTP 403/5xx, network error, ...)."""
+
+    def __init__(self, message: str, status_code: Optional[int] = None):
+        super().__init__(message)
+        self.status_code = status_code
 
 # Language-specific strings (kept for compatibility)
 SPLIT_HASH_MAP = {
@@ -328,10 +333,161 @@ class JustETFParser(HTMLParser):
         self._current_attrs = {}
 
 
-def _fetch_html(isin: str, language: str) -> str:
-    """Fetch ETF HTML from JustETF, raising typed errors on failure."""
-    url = f"https://www.justetf.com/{language}/etf-profile.html?isin={isin.upper()}#overview"
-    
+# =============================================================================
+# Popular ETFs published on the home page
+# =============================================================================
+
+# Localised h2 of the "popular ETFs and stocks" section (verified 2026-12-23
+# against https://www.justetf.com/{en,it}/).
+POPULAR_SECTION_TITLES = {
+    "en": "Popular ETFs and stocks",
+    "it": "ETF e azioni più popolari",
+}
+
+_ETF_PROFILE_MARKER = "etf-profile.html?isin="
+
+
+def _normalise_text(text: str) -> str:
+    """Collapse whitespace so markup line breaks do not affect comparisons."""
+    return " ".join(str(text).split())
+
+
+def _isin_from_href(href: str) -> Optional[str]:
+    """Extract the ISIN from an etf-profile link, or None for other links."""
+    if not href or _ETF_PROFILE_MARKER not in href:
+        return None
+    values = parse_qs(urlparse(href).query).get("isin") or []
+    isin = values[0].strip().upper() if values else ""
+    return isin or None
+
+
+class PopularETFsParser(HTMLParser):
+    """
+    Extract the popular-ETF table from the JustETF home page.
+
+    The section has no id/data-testid, so it is identified by combining two
+    anchors: the localised h2 (POPULAR_SECTION_TITLES) and the first table
+    after it whose rows link to ``etf-profile.html?isin=...``. The sibling
+    stocks table links to ``stock-profiles/`` and is discarded by construction.
+    Rows are returned in document order as dicts with the raw cell strings:
+    ``isin``, ``name``, ``fund_size_m_eur``, ``ter_pct``, ``return_1y_pct``.
+    """
+
+    def __init__(self, language: str = "en"):
+        super().__init__()
+        self.language = (language or "en").lower()
+        self.rows: List[Dict[str, str]] = []
+        self._in_h2 = False
+        self._h2_text: List[str] = []
+        self._section_seen = False
+        self._done = False
+        self._in_table = False
+        self._in_thead = False
+        self._table_rows: List[Dict[str, str]] = []
+        self._in_row = False
+        self._row_cells: List[str] = []
+        self._row_hrefs: List[str] = []
+        self._in_cell = False
+        self._cell_text: List[str] = []
+
+    def _expected_title(self) -> str:
+        return POPULAR_SECTION_TITLES.get(
+            self.language, POPULAR_SECTION_TITLES["en"])
+
+    def handle_starttag(self, tag, attrs):
+        if self._done:
+            return
+        attrs = dict(attrs)
+        if tag == "h2" and not self._section_seen:
+            self._in_h2 = True
+            self._h2_text = []
+            return
+        if not self._section_seen:
+            return
+        if tag == "table":
+            self._in_table = True
+            self._table_rows = []
+        elif self._in_table and tag == "thead":
+            self._in_thead = True
+        elif self._in_table and tag == "tr":
+            self._in_row = True
+            self._row_cells = []
+            self._row_hrefs = []
+        elif self._in_row and tag == "td":
+            self._in_cell = True
+            self._cell_text = []
+        elif self._in_row and tag == "a":
+            href = attrs.get("href", "")
+            if href:
+                self._row_hrefs.append(href)
+
+    def handle_data(self, data):
+        if self._done:
+            return
+        if self._in_h2:
+            self._h2_text.append(data)
+        elif self._in_cell:
+            self._cell_text.append(data)
+
+    def handle_endtag(self, tag):
+        if self._done:
+            return
+        if tag == "h2" and self._in_h2:
+            self._in_h2 = False
+            if _normalise_text("".join(self._h2_text)) == \
+                    _normalise_text(self._expected_title()):
+                self._section_seen = True
+            return
+        if not self._section_seen:
+            return
+        if tag == "td" and self._in_cell:
+            self._in_cell = False
+            self._row_cells.append(_normalise_text("".join(self._cell_text)))
+            self._cell_text = []
+        elif tag == "tr" and self._in_row:
+            self._in_row = False
+            if not self._in_thead:
+                self._close_row()
+        elif tag == "thead" and self._in_thead:
+            self._in_thead = False
+        elif tag == "table" and self._in_table:
+            self._in_table = False
+            self._close_table()
+
+    def _close_row(self) -> None:
+        isin = None
+        for href in self._row_hrefs:
+            isin = _isin_from_href(href)
+            if isin:
+                break
+        if not isin:
+            return
+        cells = self._row_cells
+        self._table_rows.append({
+            "isin": isin,
+            "name": cells[0] if len(cells) > 0 else "",
+            "fund_size_m_eur": cells[1] if len(cells) > 1 else "",
+            "ter_pct": cells[2] if len(cells) > 2 else "",
+            "return_1y_pct": cells[3] if len(cells) > 3 else "",
+        })
+
+    def _close_table(self) -> None:
+        # Accept only a table with at least one ETF row; otherwise keep
+        # looking at the next table after the heading.
+        if self._table_rows:
+            self.rows = self._table_rows
+            self._done = True
+
+
+def _parse_popular_html(html: str, language: str) -> List[Dict[str, str]]:
+    """Parse the popular-ETF table; empty list when the section is absent."""
+    parser = PopularETFsParser(language=language)
+    parser.feed(html)
+    return parser.rows
+
+
+def _fetch_url(url: str) -> str:
+    """Fetch a JustETF page, raising typed errors on failure."""
     headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
@@ -354,10 +510,8 @@ def _fetch_html(isin: str, language: str) -> str:
                 content = gzip.decompress(content)
             return content.decode('utf-8')
     except HTTPError as e:
-        if e.code == 404:
-            raise ETFNotFoundError(f"ETF not found on JustETF: {isin}") from e
         raise UpstreamError(
-            f"JustETF returned HTTP {e.code} for {isin}") from e
+            f"JustETF returned HTTP {e.code} for {url}", status_code=e.code) from e
     except (TimeoutError, socket.timeout) as e:
         raise UpstreamTimeoutError(
             f"JustETF request timed out after {UPSTREAM_TIMEOUT_SECONDS:.0f}s") from e
@@ -372,6 +526,23 @@ def _fetch_html(isin: str, language: str) -> str:
         raise UpstreamError(f"Could not reach JustETF: {e}") from e
 
 
+def _fetch_html(isin: str, language: str) -> str:
+    """Fetch ETF HTML from JustETF, raising typed errors on failure."""
+    url = f"https://www.justetf.com/{language}/etf-profile.html?isin={isin.upper()}#overview"
+    try:
+        return _fetch_url(url)
+    except UpstreamError as e:
+        # Keep the historical contract for profiles: an unknown ISIN is a 404.
+        if e.status_code == 404:
+            raise ETFNotFoundError(f"ETF not found on JustETF: {isin}") from e
+        raise
+
+
+def _fetch_homepage(language: str) -> str:
+    """Fetch the JustETF home page for a language, raising typed errors."""
+    return _fetch_url(f"https://www.justetf.com/{language}/")
+
+
 def _parse_html(html: str) -> Dict:
     """Parse HTML and return structured data"""
     parser = JustETFParser()
@@ -379,10 +550,19 @@ def _parse_html(html: str) -> Dict:
     return parser.data
 
 
-def _validate_or_raise(isin: str, language: str) -> None:
-    """Validate language and ISIN format, raising a typed error on failure."""
+def _validate_language(language: str) -> None:
     if language not in SUPPORTED_LANGUAGES:
         raise UnsupportedLanguageError("The selected language is not implemented yet")
+
+
+def validate_language(language: str) -> None:
+    """Public language-only validation (raises UnsupportedLanguageError)."""
+    _validate_language((language or "").lower())
+
+
+def _validate_or_raise(isin: str, language: str) -> None:
+    """Validate language and ISIN format, raising a typed error on failure."""
+    _validate_language(language)
     if not ((len(isin) == 12) and (not isin[0].isnumeric()) and (not isin[1].isnumeric())):
         raise InvalidISINError("Bad ISIN format, please check the ISIN code")
 
@@ -462,6 +642,85 @@ def get_data(myISIN: str, myLanguage: str,
     """
     data, _, _ = get_data_with_meta(myISIN, myLanguage, max_age=max_age)
     return data
+
+
+def _popular_cache_key(language: str) -> str:
+    """Cache key of the popular list; cannot collide with ISIN_lang keys."""
+    return f"popular_{language.lower()}"
+
+
+def _get_popular_raw_with_meta(
+        language: str,
+        max_age: Optional[float] = None) -> Tuple[List[Dict], float, bool]:
+    """
+    Typed core for the popular-ETF list: (raw rows, timestamp, from_cache).
+
+    Raises UnsupportedLanguageError before any network access,
+    UpstreamTimeoutError or UpstreamError (also when the popular section is
+    missing from an otherwise reachable home page).
+    """
+    language = (language or "").lower()
+    _validate_language(language)
+
+    cache_key = _popular_cache_key(language)
+    cached = _cache_lookup(cache_key, max_age=max_age)
+    if cached is not None:
+        rows, timestamp = cached
+        return rows, timestamp, True
+
+    html = _fetch_homepage(language)
+    rows = _parse_popular_html(html, language)
+    if not rows:
+        raise UpstreamError(
+            "Popular ETF section not found on the JustETF home page")
+    timestamp = _cache_store(cache_key, rows)
+    return rows, timestamp, False
+
+
+def get_popular_data_with_meta(
+        language: str,
+        max_age: Optional[float] = None) -> Tuple[Dict, float, bool]:
+    """
+    Typed popular-ETF access with cache metadata.
+
+    Returns (normalised dict, fetch timestamp, from_cache). Mirror of
+    `get_data_with_meta` for the home page list.
+    """
+    language = (language or "").lower()
+    rows, timestamp, from_cache = _get_popular_raw_with_meta(
+        language, max_age=max_age)
+    data = normalise_popular(
+        rows, language=language, scraped_at=_epoch_to_iso(timestamp))
+    return data, timestamp, from_cache
+
+
+def get_popular_data(language: str, max_age: Optional[float] = None) -> Dict:
+    """
+    Return the popular-ETF list as structured data (dict / JSON-serializable).
+
+    Typed core for the home page list: raises UnsupportedLanguageError,
+    UpstreamTimeoutError or UpstreamError instead of returning -1.
+    """
+    data, _, _ = get_popular_data_with_meta(language, max_age=max_age)
+    return data
+
+
+def getPopularETFs(language: str,
+                   max_age: Optional[float] = None) -> Union[Dict, int]:
+    """
+    Legacy wrapper for the popular-ETF list: returns -1 instead of raising.
+
+    Same error contract as getDataDict().
+    """
+    try:
+        return get_popular_data(language, max_age=max_age)
+    except ETFError as e:
+        print(f"\nERROR: {e}")
+        return -1
+    except Exception as e:
+        print("\nERROR: Unexpected error occurred while scraping the popular ETFs")
+        print(f"DEBUG: The error the program runned in is \"{e}\"")
+        return -1
 
 
 def _validate_input(isin: str, language: str) -> bool:

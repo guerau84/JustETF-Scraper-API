@@ -38,7 +38,7 @@ New class `PopularETFsParser(HTMLParser)` (working name), independent of `JustET
 
 The section is located by combining two anchors:
 
-- **Semantic anchor**: the section's localised `h2` (text per language in an `en`/`it` map, verified against the real home pages in the spike task).
+- **Semantic anchor**: the section's localised `h2`, verified against the real home pages on 2026-12-23: `{"en": "Popular ETFs and stocks", "it": "ETF e azioni più popolari"}` (the heading covers the stocks table too, hence the structural anchor below is still required).
 - **Structural anchor**: the first `table.table-hover` table after that heading whose rows link to `etf-profile.html?isin=...`. The href pattern is language-independent and excludes the stocks table by construction (`stock-profiles/...`).
 
 Alternatives discarded: relying only on the `h2` text (fragile in the face of redesigns and requiring knowledge of the exact text in each language) or only on the href (other areas of the home page could link to profiles in the future). Capture ends at the target table's `</table>`; `thead` rows are skipped, the nested `span.color_num` in the last cell is tolerated, and the row `onclick` is irrelevant to the parser.
@@ -70,7 +70,7 @@ Typed `get_popular_data(language, max_age=None)` (returns `(data, timestamp, fro
 ## Risks / Trade-offs
 
 - **No `data-testid` on the home page** → a JustETF redesign breaks the parser silently. Mitigation: dual anchor (h2 + hrefs), requiring ≥1 row to consider it a success (0 rows → 502, never an empty 200 list), and tests with a trimmed fixture.
-- **Localised `h2`/header texts for `en`/`it` not yet verified** → the first task is a spike against the real `/en/` and `/it/` home pages; if the ranking differs by locale, the `language` parameter already covers it.
+- **Localised `h2`/header texts may change** → verified on 2026-12-23 against the real `/en/` and `/it/` home pages: both locales publish the section with the same five products in the same order (`en` uses `,` thousands / `.` decimals, `it` the reverse). A redesign that renames the heading is covered by the dual anchor and the fixture tests.
 - **The home page is large** (~800 lines with charts/scripts) → parsing all of it on each cache miss costs more than a profile, but the 300 s TTL and the semaphore absorb it; without a persistent cache, each restart rescrapes once per language.
 - **The number of rows may change** (currently 5) → nothing in the parser, spec or tests should assume 5 as a constant except in the concrete fixture.
 

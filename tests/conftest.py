@@ -51,6 +51,194 @@ SAMPLE_HTML = """<html><head>
 </body></html>"""
 
 
+# Trimmed copies of the "Popular ETFs and stocks" section of the JustETF home
+# page (https://www.justetf.com/{en,it}/, checked 2026-12-23). Each fixture has
+# the ETF table followed by the stocks table, no data-testid anywhere, and
+# `etf-profile.html?isin=` links only in the ETF table.
+POPULAR_HTML_EN = """<html><body>
+<div class="jumbotron">
+  <div class="container-xxl">
+    <div class="main-title">
+      <h2>Popular ETFs and stocks</h2>
+      <p class="lead">Frequently searched by users</p>
+    </div>
+    <div class="row row-gap-7">
+      <div class="col-lg-6">
+        <div class="table-responsive mb-s">
+          <table class="table table-hover">
+            <thead class="headers-balanced-xl">
+              <tr>
+                <th><span>Fund name</span></th>
+                <th class="text-end"><span>Fund size (in m &euro;)</span></th>
+                <th class="text-end"><span>TER p.a.</span></th>
+                <th class="text-end"><span>1Y in %</span></th>
+              </tr>
+            </thead>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/en/etf-profile.html?isin=IE00B4L5Y983" class="text-decoration-underline">iShares Core MSCI World UCITS ETF USD (Acc)</a></td>
+              <td class="text-end"> 131,982 </td>
+              <td class="text-end">0.20% </td>
+              <td class="text-end"><span class="color_num">17.06%</span></td>
+            </tr>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/en/etf-profile.html?isin=IE00B5BMR087" class="text-decoration-underline">iShares Core S&amp;P 500 UCITS ETF USD (Acc)</a></td>
+              <td class="text-end"> 144,207 </td>
+              <td class="text-end">0.07% </td>
+              <td class="text-end"><span class="color_num">17.59%</span></td>
+            </tr>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/en/etf-profile.html?isin=IE00BK5BQT80" class="text-decoration-underline">Vanguard FTSE All-World UCITS ETF (USD) Accumulating</a></td>
+              <td class="text-end"> 61,557 </td>
+              <td class="text-end">0.14% </td>
+              <td class="text-end"><span class="color_num">17.10%</span></td>
+            </tr>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/en/etf-profile.html?isin=IE00B579F325" class="text-decoration-underline">Invesco Physical Gold ETC</a></td>
+              <td class="text-end"> 23,898 </td>
+              <td class="text-end">0.12% </td>
+              <td class="text-end"><span class="color_num">-10.83%</span></td>
+            </tr>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/en/etf-profile.html?isin=DE000A27Z304" class="text-decoration-underline">Bitwise Physical Bitcoin ETP</a></td>
+              <td class="text-end"> 455 </td>
+              <td class="text-end">2.00% </td>
+              <td class="text-end"><span class="color_num">-45.74%</span></td>
+            </tr>
+          </table>
+        </div>
+        <p class="mb-0"><a href="/en/search.html?search=ETFS" class="arrow-link secondary">ETF Screener</a></p>
+      </div>
+      <div class="col-lg-6">
+        <div class="table-responsive mb-s">
+          <table class="table table-hover">
+            <thead class="headers-balanced-xl">
+              <tr>
+                <th><span>Stock</span></th>
+                <th class="text-end"><span>Market cap (in m &euro;)</span></th>
+                <th><span>Sector</span></th>
+                <th class="text-end"><span>1Y in %</span></th>
+              </tr>
+            </thead>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/en/stock-profiles/US67066G1040" class="text-decoration-underline">NVIDIA Corp.</a></td>
+              <td class="text-end"> 3,169,820 </td>
+              <td>Technology</td>
+              <td class="text-end"><span class="color_num">-18.73%</span></td>
+            </tr>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/en/stock-profiles/US0378331005" class="text-decoration-underline">Apple</a></td>
+              <td class="text-end"> 4,641,098 </td>
+              <td>Technology</td>
+              <td class="text-end"><span class="color_num">+38.90%</span></td>
+            </tr>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/en/stock-profiles/US5949181045" class="text-decoration-underline">Microsoft Corp</a></td>
+              <td class="text-end"> 3,181,288 </td>
+              <td>Technology</td>
+              <td class="text-end"><span class="color_num">+3.99%</span></td>
+            </tr>
+          </table>
+        </div>
+        <p class="mb-0"><a href="/en/search.html?search=STOCKS" class="arrow-link secondary">Stock search</a></p>
+      </div>
+    </div>
+  </div>
+</div>
+</body></html>"""
+
+
+POPULAR_HTML_IT = """<html><body>
+<div class="jumbotron">
+  <div class="container-xxl">
+    <div class="main-title">
+      <h2>ETF e azioni pi&ugrave; popolari</h2>
+      <p class="lead">Ricercati pi&ugrave; spesso dagli utenti</p>
+    </div>
+    <div class="row row-gap-7">
+      <div class="col-lg-6">
+        <div class="table-responsive mb-s">
+          <table class="table table-hover">
+            <thead class="headers-balanced-xl">
+              <tr>
+                <th><span>Nome del Fondo</span></th>
+                <th class="text-end"><span>Dim. del fondo (in mln &euro;)</span></th>
+                <th class="text-end"><span>TER p.a.</span></th>
+                <th class="text-end"><span>1A in %</span></th>
+              </tr>
+            </thead>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/it/etf-profile.html?isin=IE00B4L5Y983" class="text-decoration-underline">iShares Core MSCI World UCITS ETF USD (Acc)</a></td>
+              <td class="text-end"> 131.982 </td>
+              <td class="text-end">0,20% </td>
+              <td class="text-end"><span class="color_num">17,06%</span></td>
+            </tr>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/it/etf-profile.html?isin=IE00B5BMR087" class="text-decoration-underline">iShares Core S&amp;P 500 UCITS ETF USD (Acc)</a></td>
+              <td class="text-end"> 144.207 </td>
+              <td class="text-end">0,07% </td>
+              <td class="text-end"><span class="color_num">17,59%</span></td>
+            </tr>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/it/etf-profile.html?isin=IE00BK5BQT80" class="text-decoration-underline">Vanguard FTSE All-World UCITS ETF (USD) Accumulating</a></td>
+              <td class="text-end"> 61.557 </td>
+              <td class="text-end">0,14% </td>
+              <td class="text-end"><span class="color_num">17,10%</span></td>
+            </tr>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/it/etf-profile.html?isin=IE00B579F325" class="text-decoration-underline">Invesco Physical Gold ETC</a></td>
+              <td class="text-end"> 23.898 </td>
+              <td class="text-end">0,12% </td>
+              <td class="text-end"><span class="color_num">-10,83%</span></td>
+            </tr>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/it/etf-profile.html?isin=DE000A27Z304" class="text-decoration-underline">Bitwise Physical Bitcoin ETP</a></td>
+              <td class="text-end"> 455 </td>
+              <td class="text-end">2,00% </td>
+              <td class="text-end"><span class="color_num">-45,74%</span></td>
+            </tr>
+          </table>
+        </div>
+        <p class="mb-0"><a href="/it/search.html?search=ETFS" class="arrow-link secondary">Ricerca ETF</a></p>
+      </div>
+      <div class="col-lg-6">
+        <div class="table-responsive mb-s">
+          <table class="table table-hover">
+            <thead class="headers-balanced-xl">
+              <tr>
+                <th><span>Azione</span></th>
+                <th class="text-end"><span>Capitalizzazione (in mln &euro;)</span></th>
+                <th><span>Settore</span></th>
+                <th class="text-end"><span>1A in %</span></th>
+              </tr>
+            </thead>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/it/stock-profiles/US67066G1040" class="text-decoration-underline">NVIDIA Corp.</a></td>
+              <td class="text-end"> 3.169.820 </td>
+              <td>Tecnologia</td>
+              <td class="text-end"><span class="color_num">-18,73%</span></td>
+            </tr>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/it/stock-profiles/US0378331005" class="text-decoration-underline">Apple</a></td>
+              <td class="text-end"> 4.641.098 </td>
+              <td>Tecnologia</td>
+              <td class="text-end"><span class="color_num">+38,90%</span></td>
+            </tr>
+            <tr onclick="event.target.nodeName !== 'A' &amp;&amp; this.querySelector('a').click();">
+              <td><a href="/it/stock-profiles/US5949181045" class="text-decoration-underline">Microsoft Corp</a></td>
+              <td class="text-end"> 3.181.288 </td>
+              <td>Tecnologia</td>
+              <td class="text-end"><span class="color_num">+3,99%</span></td>
+            </tr>
+          </table>
+        </div>
+        <p class="mb-0"><a href="/it/search.html?search=STOCKS" class="arrow-link secondary">Ricerca di azioni</a></p>
+      </div>
+    </div>
+  </div>
+</div>
+</body></html>"""
+
+
 SAMPLE_DATA = {
     "isin": "IE00B4L5Y983",
     "language": "en",
@@ -97,6 +285,16 @@ def sample_data():
 @pytest.fixture
 def sample_html():
     return SAMPLE_HTML
+
+
+@pytest.fixture
+def popular_html_en():
+    return POPULAR_HTML_EN
+
+
+@pytest.fixture
+def popular_html_it():
+    return POPULAR_HTML_IT
 
 
 @pytest.fixture(autouse=True)

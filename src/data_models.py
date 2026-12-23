@@ -91,6 +91,32 @@ def _count_to_int(value: Any) -> Optional[int]:
         return None
 
 
+def _locale_amount_to_float(value: Any,
+                            language: Optional[str]) -> Optional[float]:
+    """
+    Convert a published amount to a number, interpreting separators by locale.
+
+    en: thousands "," and decimal "."  -> "131,982" -> 131982
+    it: thousands "." and decimal ","  -> "131.982" -> 131982
+    Missing/placeholder values ("-", "", "n/a") -> None. Integral amounts are
+    returned as int so the JSON matches the published table.
+    """
+    if _is_missing(value):
+        return None
+    text = re.sub(r"[^0-9,.\-+]", "", str(value))
+    if not text:
+        return None
+    if (language or "en").lower() == "it":
+        text = text.replace(".", "").replace(",", ".")
+    else:
+        text = text.replace(",", "")
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    return int(number) if number.is_integer() else number
+
+
 def _snake_case(name: str) -> str:
     """'Index Name' -> 'index_name', 'Ter' -> 'ter'."""
     return re.sub(r"\s+", "_", str(name).strip().lower())
@@ -187,6 +213,57 @@ def get_url(isin: Optional[str], language: Optional[str]) -> Optional[str]:
     if not isin or not language:
         return None
     return f"https://www.justetf.com/{language.lower()}/etf-profile.html?isin={isin.upper()}#overview"
+
+
+def normalise_popular(raw_rows: List[Dict],
+                      language: Optional[str] = None,
+                      scraped_at: Optional[str] = None) -> Dict:
+    """
+    Normalize the popular-ETF rows parsed from the JustETF home page
+    (see JustETFScraper_modern.PopularETFsParser) into the payload served by
+    GET /etfs/popular:
+
+    {
+      "language": "en" | "it",
+      "source_url": home page used as source,
+      "scraped_at": ISO-8601 UTC timestamp,
+      "count": int,
+      "etfs": [
+        {"rank": 1, "isin", "name", "url",
+         "fund_size_m_eur": number | None,
+         "ter_pct": float | None,
+         "return_1y_pct": float | None},
+        ...
+      ]
+    }
+
+    `rank` follows the published document order (1-based); it is never
+    reordered by fund size. Numeric strings are interpreted according to
+    `language`; missing values become None.
+    """
+    language = (language or "en").lower()
+    etfs: List[Dict[str, Any]] = []
+    for rank, row in enumerate(raw_rows or [], start=1):
+        isin = _clean_string(row.get("isin"))
+        isin = isin.upper() if isin else None
+        etfs.append({
+            "rank": rank,
+            "isin": isin,
+            "name": _clean_string(row.get("name")),
+            "url": get_url(isin, language) if isin else None,
+            "fund_size_m_eur": _locale_amount_to_float(
+                row.get("fund_size_m_eur"), language),
+            "ter_pct": _pct_to_float(row.get("ter_pct")),
+            "return_1y_pct": _pct_to_float(row.get("return_1y_pct")),
+        })
+    return {
+        "language": language,
+        "source_url": f"https://www.justetf.com/{language}/",
+        "scraped_at": scraped_at or _utcnow_iso(),
+        "count": len(etfs),
+        "etfs": etfs,
+    }
+
 
 
 # =============================================================================
